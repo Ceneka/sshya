@@ -7,11 +7,13 @@ import {
   getConnections,
   initDB,
   LinkedConnectionError,
+  ReadonlyConnectionError,
   recordConnectionUsage,
-  recordConnectionsUsage,
+  recordConnectionsUsageAsync,
   removeConnection,
   updateConnection,
   upsertConnection,
+  withStoreLockAsync,
   type Connection,
 } from '../database';
 import {
@@ -63,9 +65,11 @@ const failResult = (message: string, errorKind: string): ToolResult =>
 const storeFailure = (err: unknown): ToolResult =>
   err instanceof LinkedConnectionError
     ? ok({ ok: false, errorKind: err.errorKind, error: err.message, hint: 'Edit it in the lazybackup web UI; only keyPath, remotePath, and readonly are local.' }, true)
-    : isStoreError(err)
-      ? ok({ ok: false, errorKind: err.errorKind, error: err.message, ...(err.hint ? { hint: err.hint } : {}) }, true)
-      : failResult(err instanceof Error ? err.message : String(err), 'store_error');
+    : err instanceof ReadonlyConnectionError
+      ? ok({ ok: false, errorKind: err.errorKind, error: err.message, hint: err.hint }, true)
+      : isStoreError(err)
+        ? ok({ ok: false, errorKind: err.errorKind, error: err.message, ...(err.hint ? { hint: err.hint } : {}) }, true)
+        : failResult(err instanceof Error ? err.message : String(err), 'store_error');
 
 /**
  * Turn any store error thrown by a tool handler into a structured failResult.
@@ -348,17 +352,22 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           return failResult(parsed.error.issues.map(issue => issue.message).join(', '), 'invalid_arguments');
         }
 
-        const existed = Boolean(getConnectionByAlias(parsed.data.alias));
         try {
-          const connection = upsertConnection({
-            alias: parsed.data.alias,
-            user: parsed.data.user,
-            host: parsed.data.host,
-            port: parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
-            key_path: parsed.data.key_path,
-            remote_path: parsed.data.remote_path,
-            readonly: parsed.data.readonly,
-          }, overwrite === true);
+          // Acquire asynchronously: a busy store lock must not freeze the whole
+          // MCP server (and every in-flight tool call) for five seconds.
+          const { connection, existed } = await withStoreLockAsync(() => {
+            const existed = Boolean(getConnectionByAlias(parsed.data.alias));
+            const connection = upsertConnection({
+              alias: parsed.data.alias,
+              user: parsed.data.user,
+              host: parsed.data.host,
+              port: parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
+              key_path: parsed.data.key_path,
+              remote_path: parsed.data.remote_path,
+              readonly: parsed.data.readonly,
+            }, overwrite === true, { refuseReadonlyClear: true });
+            return { connection, existed };
+          });
           notifyConnectionsChanged(server);
           return ok({ ok: true, created: !existed, connection: serializeConnection(connection) });
         } catch (err) {
@@ -420,17 +429,20 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         }
 
         try {
-          updateConnection(
-            alias,
-            parsed.data.user,
-            parsed.data.host,
-            parsed.data.key_path ?? '',
-            parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
-            parsed.data.remote_path,
-            parsed.data.alias,
-            parsed.data.readonly,
-          );
-          const connection = getConnectionByAlias(parsed.data.alias);
+          const connection = await withStoreLockAsync(() => {
+            updateConnection(
+              alias,
+              parsed.data.user,
+              parsed.data.host,
+              parsed.data.key_path ?? '',
+              parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
+              parsed.data.remote_path,
+              parsed.data.alias,
+              parsed.data.readonly,
+              { refuseReadonlyClear: true },
+            );
+            return getConnectionByAlias(parsed.data.alias);
+          });
           notifyConnectionsChanged(server);
           return ok({ ok: true, connection: connection ? serializeConnection(connection) : undefined });
         } catch (err) {
@@ -463,7 +475,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           }, true);
         }
         try {
-          removeConnection(alias);
+          await withStoreLockAsync(() => removeConnection(alias));
         } catch (err) {
           return storeFailure(err);
         }
@@ -675,7 +687,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         uniqueAliases.length,
       ));
       await Promise.all(Array.from({ length: workers }, worker));
-      recordConnectionsUsage(usedAliases);
+      await recordConnectionsUsageAsync(usedAliases);
 
       // Workers always fill every slot unless failFast stopped them.
       for (let index = 0; index < results.length; index += 1) {
@@ -994,11 +1006,19 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         // One store write for the whole batch; `error` is all-or-nothing.
         let outcome;
         try {
-          outcome = await applyImport(accepted, overwrite === true ? 'overwrite' : 'skip');
+          outcome = await applyImport(accepted, overwrite === true ? 'overwrite' : 'skip', { asyncLock: true });
         } catch (err) {
           return storeFailure(err);
         }
+        // A linked entry is a warning, not an invalid input: the rest of the
+        // batch was imported and the lazybackup UI owns that alias. Folding it
+        // into `invalid` used to turn a successful merge into ok:false.
+        const warnings: Array<{ alias: string; message: string; errorKind: 'linked_connection' }> = [];
         for (const issue of outcome.issues) {
+          if (issue.errorKind === 'linked_connection') {
+            warnings.push({ alias: issue.alias, message: issue.message, errorKind: 'linked_connection' });
+            continue;
+          }
           invalid.push({ connection: { alias: issue.alias }, error: issue.message, errorKind: issue.errorKind });
         }
 
@@ -1011,6 +1031,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           updated: outcome.updated,
           skipped: outcome.skipped,
           invalid,
+          ...(warnings.length > 0 ? { warnings } : {}),
           ...(refused.length > 0
             ? { refused, errorKind: 'alias_not_allowed' as const }
             : {}),

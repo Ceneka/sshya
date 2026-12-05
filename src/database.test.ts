@@ -10,12 +10,15 @@ import {
   getStoreLockPath,
   initDB,
   LinkedConnectionError,
+  ReadonlyConnectionError,
   readConnectionsUncached,
   recordConnectionsUsage,
   replaceConnections,
   StoreError,
+  updateConnection,
   upsertConnection,
   withStoreLock,
+  withStoreLockAsync,
 } from './database';
 
 let previousDb: string | undefined;
@@ -174,6 +177,30 @@ describe('usage tracking', () => {
     expect(countStoreWrites(() => recordConnectionsUsage(['a']))).toBe(1);
   });
 
+  test('re-using an older alias updates it so the picker order follows usage', () => {
+    initDB();
+    upsertConnection({ alias: 'a', user: 'u', host: 'h' });
+    upsertConnection({ alias: 'b', user: 'u', host: 'h' });
+    const now = Date.now();
+    const stored = JSON.parse(fs.readFileSync(dbPath, 'utf8')) as Array<{ alias: string; lastUsed?: number }>;
+    stored.find(connection => connection.alias === 'a')!.lastUsed = now - 1_000;
+    stored.find(connection => connection.alias === 'b')!.lastUsed = now - 2_000;
+    fs.writeFileSync(dbPath, JSON.stringify(stored, null, 2));
+
+    // `a` is already the most recent one: its write is throttled.
+    expect(countStoreWrites(() => recordConnectionsUsage(['a']))).toBe(0);
+
+    // Using `b` moves it to the top, so the next `a` must be written even
+    // though it was used less than a minute ago (A, B, A ordering).
+    expect(countStoreWrites(() => recordConnectionsUsage(['b']))).toBe(1);
+    expect(countStoreWrites(() => recordConnectionsUsage(['a']))).toBe(1);
+
+    const lastUsed = (alias: string) =>
+      JSON.parse(fs.readFileSync(dbPath, 'utf8'))
+        .find((connection: { alias: string }) => connection.alias === alias).lastUsed as number;
+    expect(lastUsed('a')).toBeGreaterThanOrEqual(lastUsed('b'));
+  });
+
   test('is best effort when the store cannot be written', () => {
     initDB();
     upsertConnection({ alias: 'a', user: 'cnk', host: '127.0.0.1' });
@@ -293,6 +320,164 @@ describe('store lock', () => {
       expect(fs.existsSync(lockPath)).toBe(true);
       fs.rmSync(lockPath, { force: true });
     }
+  });
+
+  test('a live owner is not stolen just because the lock is older than 30 s', () => {
+    initDB();
+    const lockPath = getStoreLockPath();
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: process.pid,
+      nonce: 'slow-writer',
+      at: Date.now() - 61_000,
+    }));
+
+    try {
+      expect(() => withStoreLock(() => 1, { timeoutMs: 80 })).toThrow(StoreError);
+      expect(fs.existsSync(lockPath)).toBe(true);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
+
+  test('two thieves never enter the critical section together', async () => {
+    initDB();
+    const lockPath = getStoreLockPath();
+    // A dead pid is stale immediately, so both children try to steal it.
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: 2_147_483_647,
+      nonce: 'dead',
+      at: Date.now(),
+    }));
+
+    const log = path.join(tempDir, 'critical.log');
+    // Widen the window between the stale check and the rename. With a blind
+    // rename (the old implementation), the second thief moves the fresh lock
+    // the first one already created and both run the critical section.
+    const script = `
+      import fs from 'fs';
+      const { withStoreLock } = await import(${JSON.stringify(dbSource)});
+      const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      const originalRename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (String(from).endsWith('.lock') && String(to).includes('.stale.')) sleep(120);
+        return originalRename(from, to);
+      };
+      withStoreLock(() => {
+        fs.appendFileSync(process.env.SSHYA_TEST_LOG, 'enter\\n');
+        sleep(200);
+        fs.appendFileSync(process.env.SSHYA_TEST_LOG, 'exit\\n');
+      });
+    `;
+    const children = [0, 1].map(() => Bun.spawn([process.execPath, '-e', script], {
+      env: { ...process.env, SSHYA_DB: dbPath, HOME: tempDir, SSHYA_TEST_LOG: log },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    }));
+    for (const child of children) {
+      const code = await child.exited;
+      if (code !== 0) {
+        throw new Error(`child failed (${code}): ${await new Response(child.stderr).text()}`);
+      }
+    }
+
+    const events = fs.readFileSync(log, 'utf8').trim().split('\n');
+    expect(events.filter(event => event === 'enter')).toHaveLength(2);
+    expect(events.filter(event => event === 'exit')).toHaveLength(2);
+    // Every enter must be followed by an exit before the next enter.
+    const firstEnter = events.indexOf('enter');
+    expect(events[firstEnter + 1]).toBe('exit');
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(`${lockPath}.steal`)).toBe(false);
+  }, 20_000);
+
+  test('a failed lock metadata write leaves no lock behind', () => {
+    initDB();
+    const lockPath = getStoreLockPath();
+    const originalWrite = fs.writeSync;
+    fs.writeSync = (() => {
+      const error = new Error('no space left on device') as NodeJS.ErrnoException;
+      error.code = 'ENOSPC';
+      throw error;
+    }) as typeof fs.writeSync;
+    try {
+      expect(() => withStoreLock(() => 1)).toThrow(StoreError);
+    } finally {
+      fs.writeSync = originalWrite;
+    }
+
+    expect(fs.existsSync(lockPath)).toBe(false);
+    // The next mutation must not pay the five-second lock timeout.
+    expect(withStoreLock(() => 2)).toBe(2);
+  });
+
+  test('withStoreLockAsync yields while waiting instead of blocking the event loop', async () => {
+    initDB();
+    const lockPath = getStoreLockPath();
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'other', at: Date.now() }));
+
+    let ticks = 0;
+    const timer = setInterval(() => { ticks += 1; }, 20);
+    const started = Date.now();
+    const pending = withStoreLockAsync(() => 42, { timeoutMs: 2_000 });
+    setTimeout(() => fs.rmSync(lockPath, { force: true }), 100);
+
+    try {
+      await expect(pending).resolves.toBe(42);
+    } finally {
+      clearInterval(timer);
+    }
+    expect(Date.now() - started).toBeGreaterThanOrEqual(80);
+    expect(ticks).toBeGreaterThan(1);
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  test('withStoreLockAsync still times out with store_locked', async () => {
+    initDB();
+    const lockPath = getStoreLockPath();
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'other', at: Date.now() }));
+    try {
+      const error = await withStoreLockAsync(() => 1, { timeoutMs: 80 }).catch(err => err);
+      expect(error).toBeInstanceOf(StoreError);
+      expect((error as StoreError).errorKind).toBe('store_locked');
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
+});
+
+describe('symlinked store', () => {
+  test('writes through the link and keeps the symlink', () => {
+    const realPath = path.join(tempDir, 'dotfiles-sshm.json');
+    const linkPath = path.join(tempDir, 'sshm-link.json');
+    fs.writeFileSync(realPath, JSON.stringify([{ id: 1, alias: 'old', user: 'u', host: 'h' }], null, 2));
+    fs.symlinkSync(realPath, linkPath);
+    process.env.SSHYA_DB = linkPath;
+
+    addConnection('new', 'u', 'h');
+
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    const stored = JSON.parse(fs.readFileSync(realPath, 'utf8')) as Array<{ alias: string }>;
+    expect(stored.map(connection => connection.alias).sort()).toEqual(['new', 'old']);
+    expect(getConnections().map(connection => connection.alias).sort()).toEqual(['new', 'old']);
+    // The link and the real path must share a lock.
+    expect(getStoreLockPath(linkPath)).toBe(getStoreLockPath(realPath));
+  });
+
+  test('refuses a dangling symlink instead of replacing it', () => {
+    const missing = path.join(tempDir, 'missing-target.json');
+    const linkPath = path.join(tempDir, 'dangling.json');
+    fs.symlinkSync(missing, linkPath);
+    process.env.SSHYA_DB = linkPath;
+
+    expect(() => addConnection('new', 'u', 'h')).toThrow(StoreError);
+    try {
+      addConnection('new', 'u', 'h');
+    } catch (err) {
+      expect((err as StoreError).errorKind).toBe('io_error');
+      expect((err as StoreError).message).toContain('symlink');
+    }
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(missing)).toBe(false);
   });
 });
 
@@ -431,5 +616,50 @@ describe('upsertConnection merge', () => {
     addConnection('old', 'u', 'h');
     fs.writeFileSync(dbPath, JSON.stringify([{ id: 1, alias: 'old', user: 'u', host: 'h' }, { id: 2, alias: 'external', user: 'u', host: 'h' }], null, 2));
     expect(readConnectionsUncached().map(connection => connection.alias)).toEqual(['old', 'external']);
+  });
+});
+
+describe('orphan temp files', () => {
+  test('a write removes only temp files older than an hour', () => {
+    initDB();
+    addConnection('one', 'u', 'h');
+    const base = path.basename(dbPath);
+    const oldTemp = path.join(tempDir, `.${base}.999.old.tmp`);
+    const freshTemp = path.join(tempDir, `.${base}.999.fresh.tmp`);
+    fs.writeFileSync(oldTemp, 'stale');
+    fs.writeFileSync(freshTemp, 'in-flight');
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    fs.utimesSync(oldTemp, old, old);
+
+    addConnection('two', 'u', 'h');
+
+    expect(fs.existsSync(oldTemp)).toBe(false);
+    expect(fs.existsSync(freshTemp)).toBe(true);
+  });
+});
+
+describe('readonly guard under the lock', () => {
+  test('refuseReadonlyClear refuses to clear a flag set by a concurrent writer', () => {
+    initDB();
+    replaceConnections([{
+      id: 1,
+      alias: 'web',
+      user: 'u',
+      host: 'h',
+      readonly: true,
+    }]);
+
+    expect(() => upsertConnection(
+      { alias: 'web', user: 'u', host: 'h', readonly: false },
+      true,
+      { refuseReadonlyClear: true },
+    )).toThrow(ReadonlyConnectionError);
+
+    expect(() => updateConnection(
+      'web', 'u', 'h', undefined, undefined, undefined, undefined, false,
+      { refuseReadonlyClear: true },
+    )).toThrow(ReadonlyConnectionError);
+
+    expect(getConnectionByAlias('web')?.readonly).toBe(true);
   });
 });

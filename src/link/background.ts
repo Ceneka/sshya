@@ -17,6 +17,14 @@ import { readLinkState, writeLinkState } from './config';
 /** Hidden commander command the background child runs. Not in `--help`. */
 export const BACKGROUND_SYNC_COMMAND = '__sync';
 export const SYNC_LOCK_STALE_MS = 60_000;
+/**
+ * A lock with a live pid is not stolen on the normal timer: the sync may be
+ * legitimately slow (network, key authorization) and removing its lock would
+ * let `link set`/the child race it. Only a wedged process is reclaimed.
+ */
+export const SYNC_LOCK_LIVE_STALE_MS = 10 * 60_000;
+/** `<lock>.steal` serializes thieves; only held for a few syscalls. */
+const SYNC_STEAL_LOCK_STALE_MS = 30_000;
 
 export const getSyncLockPath = (): string => path.join(path.dirname(getDbPath()), 'link-sync.lock');
 
@@ -81,10 +89,14 @@ let nonceCounter = 0;
 const makeNonce = (): string =>
   `${process.pid.toString(36)}-${Date.now().toString(36)}-${(nonceCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+const lockAge = (info: { at?: number }, mtime: number, now: number): number =>
+  now - (info.at ?? mtime);
+
 /**
  * True when a live background sync holds the lock. A lock left by a dead
- * process is stale immediately, even inside the 60 s window; the age check
- * still covers a wedged process that never exits.
+ * process is stale immediately; a *live* owner keeps it even past the normal
+ * 60 s window (a slow network sync must not lose its lock), until the much
+ * longer wedged-process threshold.
  */
 export const isSyncLockFresh = (options: { now?: number; file?: string } = {}): boolean => {
   const file = options.file ?? getSyncLockPath();
@@ -92,49 +104,154 @@ export const isSyncLockFresh = (options: { now?: number; file?: string } = {}): 
   if (mtime === undefined) {
     return false;
   }
+  const now = options.now ?? Date.now();
   const info = readLockInfo(file);
   if (info.pid !== undefined && !pidIsAlive(info.pid)) {
     return false;
   }
-  const at = info.at ?? mtime;
-  return (options.now ?? Date.now()) - at < SYNC_LOCK_STALE_MS;
+  const staleMs = info.pid !== undefined ? SYNC_LOCK_LIVE_STALE_MS : SYNC_LOCK_STALE_MS;
+  return lockAge(info, mtime, now) < staleMs;
+};
+
+interface LockCreateResult {
+  nonce?: string;
+  exists?: boolean;
+}
+
+/**
+ * Create a lock file with `wx` and write its metadata. A file this process
+ * created but failed to finish (ENOSPC, EIO) is removed so the next sync is
+ * not blocked for a minute by a half-written lock.
+ */
+const createLockFile = (file: string, nonce: string, now: number): LockCreateResult => {
+  let fd: number | undefined;
+  let created = false;
+  try {
+    fd = fs.openSync(file, 'wx', 0o600);
+    created = true;
+    try {
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: now, nonce }));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+      fd = undefined;
+    }
+    return { nonce };
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // The original error matters more.
+      }
+    }
+    if (!created) {
+      return { exists: (err as NodeJS.ErrnoException).code === 'EEXIST' };
+    }
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Best effort.
+    }
+    return {};
+  }
+};
+
+const releaseOwnedLock = (file: string, nonce: string): void => {
+  if (readLockInfo(file).nonce !== nonce) {
+    return;
+  }
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // Best effort: a leftover lock goes stale after the threshold.
+  }
 };
 
 /**
- * Move a stale lock out of the way. The exact content read twice must match
- * before the rename, so a lock another process just created is never stolen.
+ * Take `<lock>.steal` so only one process at a time can replace a stale lock.
+ * Comparing the lock's content before a blind rename is not enough: two
+ * thieves can both pass the check, and the second rename then moves the fresh
+ * lock the first one already created. A dead or very old mutex is reclaimed.
+ */
+const acquireStealMutex = (file: string, now: number): string | undefined => {
+  const mutex = `${file}.steal`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const nonce = makeNonce();
+    const created = createLockFile(mutex, nonce, now);
+    if (created.nonce) {
+      return nonce;
+    }
+    if (!created.exists) {
+      return undefined;
+    }
+    const info = readLockInfo(mutex);
+    const mtime = statMtime(mutex);
+    const stale = mtime === undefined
+      || (info.pid !== undefined && !pidIsAlive(info.pid))
+      || lockAge(info, mtime, now) >= SYNC_STEAL_LOCK_STALE_MS;
+    if (!stale) {
+      return undefined;
+    }
+    const grave = `${mutex}.stale.${makeNonce()}`;
+    try {
+      fs.renameSync(mutex, grave);
+    } catch {
+      return undefined;
+    }
+    try {
+      fs.rmSync(grave, { force: true });
+    } catch {
+      // Best effort.
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Move a stale lock out of the way while holding `<lock>.steal`. Re-read the
+ * content and compare it immediately before the rename, so a fresh lock that
+ * replaced the stale one is never moved away.
  */
 const stealSyncLock = (file: string, now: number): boolean => {
-  let first: string;
+  const mutexNonce = acquireStealMutex(file, now);
+  if (!mutexNonce) {
+    return false;
+  }
   try {
-    first = fs.readFileSync(file, 'utf8');
-  } catch {
+    let first: string;
+    try {
+      first = fs.readFileSync(file, 'utf8');
+    } catch {
+      return true;
+    }
+    if (isSyncLockFresh({ now, file })) {
+      return false;
+    }
+    let second: string;
+    try {
+      second = fs.readFileSync(file, 'utf8');
+    } catch {
+      return true;
+    }
+    if (first !== second) {
+      return false;
+    }
+    const grave = `${file}.stale.${makeNonce()}`;
+    try {
+      fs.renameSync(file, grave);
+    } catch {
+      return false;
+    }
+    try {
+      fs.rmSync(grave, { force: true });
+    } catch {
+      // Best effort.
+    }
     return true;
+  } finally {
+    releaseOwnedLock(`${file}.steal`, mutexNonce);
   }
-  if (isSyncLockFresh({ now, file })) {
-    return false;
-  }
-  let second: string;
-  try {
-    second = fs.readFileSync(file, 'utf8');
-  } catch {
-    return true;
-  }
-  if (first !== second) {
-    return false;
-  }
-  const grave = `${file}.stale.${makeNonce()}`;
-  try {
-    fs.renameSync(file, grave);
-  } catch {
-    return false;
-  }
-  try {
-    fs.rmSync(grave, { force: true });
-  } catch {
-    // Best effort.
-  }
-  return true;
 };
 
 /**
@@ -152,26 +269,20 @@ export const acquireSyncLockOwner = (
   } catch {
     return undefined;
   }
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const nonce = makeNonce();
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: now, nonce }));
-      } finally {
-        fs.closeSync(fd);
-      }
+    const created = createLockFile(file, nonce, now);
+    if (created.nonce) {
       return { pid: process.pid, nonce };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        return undefined;
-      }
-      if (isSyncLockFresh({ now, file })) {
-        return undefined;
-      }
-      if (!stealSyncLock(file, now)) {
-        return undefined;
-      }
+    }
+    if (!created.exists) {
+      return undefined;
+    }
+    if (isSyncLockFresh({ now, file })) {
+      return undefined;
+    }
+    if (!stealSyncLock(file, now)) {
+      return undefined;
     }
   }
   return undefined;
@@ -286,6 +397,16 @@ const recordSpawnAttempt = (): void => {
 };
 
 /**
+ * A `bun build --compile` binary exposes a virtual `/$bunfs/root/...` entry in
+ * `process.argv[1]`. It exists for `fs` but cannot be run as a script (the
+ * child fails with "unknown command"), so the child must be the executable
+ * itself plus the hidden command. An entry without a JS/TS extension is
+ * treated the same way: the compiled CLI is the only supported case.
+ */
+export const isCompiledBunEntry = (entryPath: string): boolean =>
+  entryPath.includes('/$bunfs/') || !/\.(?:[cm]?[jt]sx?)$/i.test(entryPath);
+
+/**
  * Launch `sshya __sync` detached. The entry path is passed in by the caller
  * (`index.ts`/`s.ts`) because bundled code can live in a `dist/` chunk whose
  * own `import.meta.url` does not point at the CLI entry.
@@ -302,12 +423,16 @@ export const spawnBackgroundSync = (
   try {
     const exists = options.exists ?? fs.existsSync;
     recordSpawnAttempt();
-    if (!exists(entryPath)) {
+    const compiled = isCompiledBunEntry(entryPath);
+    if (!compiled && !exists(entryPath)) {
       return false;
     }
+    const args = compiled
+      ? [BACKGROUND_SYNC_COMMAND]
+      : [entryPath, BACKGROUND_SYNC_COMMAND];
     const child = (options.spawnImpl ?? spawn)(
       options.execPath ?? process.execPath,
-      [entryPath, BACKGROUND_SYNC_COMMAND],
+      args,
       { detached: true, stdio: 'ignore', env: options.env ?? process.env },
     );
     child.on('error', () => {

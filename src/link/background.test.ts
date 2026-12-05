@@ -5,19 +5,22 @@ import path from 'path';
 import { spawn } from 'child_process';
 import {
   BACKGROUND_SYNC_COMMAND,
+  SYNC_LOCK_LIVE_STALE_MS,
   SYNC_LOCK_STALE_MS,
   acquireSyncLock,
   acquireSyncLockOwner,
   acquireSyncLockWait,
   backgroundSyncEnabled,
   getSyncLockPath,
+  isCompiledBunEntry,
   isSyncLockFresh,
   planCliAutoSync,
   releaseSyncLock,
   spawnBackgroundSync,
 } from './background';
+import { autoSyncForCli } from './autoSync';
 import { autoSyncDue, type AutoSyncGate } from './sync';
-import { readLinkState, type LinkConfig } from './config';
+import { readLinkState, writeLinkState, type LinkConfig } from './config';
 
 const ENV_KEYS = [
   'SSHYA_DB',
@@ -143,6 +146,55 @@ describe('spawnBackgroundSync', () => {
     expect(BACKGROUND_SYNC_COMMAND).toBe('__sync');
   });
 
+  test('a compiled Bun entry spawns the executable with only the hidden command', () => {
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    const fakeSpawn = ((command: string, args: readonly string[]) => {
+      calls.push({ command, args });
+      return { on: () => {}, unref: () => {} };
+    }) as unknown as typeof spawn;
+
+    expect(isCompiledBunEntry('/$bunfs/root/sshya-abc')).toBe(true);
+    expect(isCompiledBunEntry('/usr/local/bin/sshya')).toBe(true);
+    expect(isCompiledBunEntry('/cli/dist/index.js')).toBe(false);
+    expect(isCompiledBunEntry('/cli/index.ts')).toBe(false);
+
+    // `exists` must not even be consulted: the virtual /$bunfs path exists but
+    // the child cannot be run as a script.
+    expect(spawnBackgroundSync('/$bunfs/root/sshya-abc', {
+      spawnImpl: fakeSpawn,
+      execPath: '/usr/local/bin/sshya',
+      exists: () => false,
+    })).toBe(true);
+    expect(calls).toEqual([{ command: '/usr/local/bin/sshya', args: [BACKGROUND_SYNC_COMMAND] }]);
+  });
+
+  test('a failed spawn falls back to the foreground sync despite the recorded attempt', async () => {
+    process.env.SSHYA_LINK_URL = 'https://lb.test';
+    process.env.SSHYA_LINK_TOKEN = 'tok';
+    writeLinkState({ lastSyncAt: 1_000 });
+    const originalFetch = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      // The entry path does not exist, so spawnBackgroundSync records
+      // lastAttemptAt and returns false. Without ignoreRecentAttempt the
+      // foreground fallback would be skipped by the 60 s backoff.
+      await autoSyncForCli(true, { entryPath: path.join(tempDir, 'missing-entry.js') });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(requests).toBeGreaterThan(0);
+    expect(readLinkState().lastSyncAt).toBeGreaterThan(1_000);
+  });
+
   test('a failing spawner is reported instead of throwing', () => {
     const fakeSpawn = (() => {
       throw new Error('nope');
@@ -237,6 +289,52 @@ describe('sync lock', () => {
     expect(acquireSyncLock({ now })).toBe(true);
     releaseSyncLock({ pid: process.pid });
     expect(fs.existsSync(lock)).toBe(false);
+  });
+
+  test('a live owner keeps the lock past the normal window until the wedged threshold', () => {
+    const lock = getSyncLockPath();
+    const now = Date.now();
+    fs.writeFileSync(lock, JSON.stringify({
+      pid: process.pid,
+      at: now - SYNC_LOCK_STALE_MS - 1_000,
+      nonce: 'slow-network-sync',
+    }));
+
+    try {
+      expect(isSyncLockFresh({ now })).toBe(true);
+      expect(acquireSyncLock({ now })).toBe(false);
+      expect(JSON.parse(fs.readFileSync(lock, 'utf8'))).toMatchObject({ nonce: 'slow-network-sync' });
+    } finally {
+      fs.rmSync(lock, { force: true });
+    }
+
+    // A wedged live owner is eventually reclaimed.
+    fs.writeFileSync(lock, JSON.stringify({
+      pid: process.pid,
+      at: now - SYNC_LOCK_LIVE_STALE_MS - 1_000,
+      nonce: 'wedged',
+    }));
+    expect(isSyncLockFresh({ now })).toBe(false);
+    expect(acquireSyncLock({ now })).toBe(true);
+    releaseSyncLock({ pid: process.pid });
+  });
+
+  test('a failed lock metadata write leaves no lock behind', () => {
+    const lock = getSyncLockPath();
+    const originalWrite = fs.writeSync;
+    fs.writeSync = (() => {
+      const error = new Error('no space left on device') as NodeJS.ErrnoException;
+      error.code = 'ENOSPC';
+      throw error;
+    }) as typeof fs.writeSync;
+    try {
+      expect(acquireSyncLock()).toBe(false);
+    } finally {
+      fs.writeSync = originalWrite;
+    }
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(acquireSyncLock()).toBe(true);
+    releaseSyncLock({ pid: process.pid });
   });
 
   test('acquireSyncLockWait waits for a running sync instead of failing', async () => {
