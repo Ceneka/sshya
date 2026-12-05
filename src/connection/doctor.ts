@@ -183,7 +183,7 @@ const checkAgent = (): DoctorCheck => {
   };
 };
 
-const checkPool = (): DoctorCheck => {
+const checkPool = async (): Promise<DoctorCheck> => {
   if (!isMultiplexingSupported()) {
     return {
       id: 'connection-pool',
@@ -203,7 +203,7 @@ const checkPool = (): DoctorCheck => {
     };
   }
 
-  const status = poolStatus();
+  const status = await poolStatus();
   const active = status.entries.filter(entry => entry.alive).length;
   return {
     id: 'connection-pool',
@@ -277,7 +277,7 @@ export async function doctorCommand(options: DoctorOptions = {}): Promise<void> 
     db.check,
     checkKeys(db.connections),
     checkAgent(),
-    checkPool(),
+    await checkPool(),
     checkConfig(),
   ];
 

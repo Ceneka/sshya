@@ -94,14 +94,6 @@ export const controlSocketPath = (connection: Connection): string => {
   return path.join(getControlDir(), digest);
 };
 
-export const hasControlSocket = (connection: Connection): boolean => {
-  try {
-    return fs.existsSync(controlSocketPath(connection));
-  } catch {
-    return false;
-  }
-};
-
 export interface ControlSocketStat {
   inode: number;
   mtimeMs: number;
