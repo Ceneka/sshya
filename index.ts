@@ -4,9 +4,9 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Command, InvalidArgumentError } from 'commander';
 import pkg from './package.json' with { type: "json" };
-import { initDB } from './src/database';
 import { parseByteSize, type CaptureMode } from './src/helpers/capture';
 import type { HostKeyChecking } from './src/helpers/ssh';
+import { linkConfigured } from './src/link/configured';
 import { jsonEnabled } from './src/output';
 
 const version = pkg?.version ?? '1.0.0';
@@ -20,8 +20,9 @@ if (process.stdin.isTTY && process.stdout.isTTY) {
 
 const program = new Command();
 
-// Initialize the store lazily, only when a command actually runs. `--version`,
-// `--help`, and a bare `sshya` must not create or rewrite the database.
+// The store opens lazily inside the command module: `readDB()` tolerates a
+// missing file and `writeDB()` creates the directory, so `--version`, `--help`,
+// a bare `sshya`, and read-only commands never initialize or rewrite it.
 // Commands that read connections refresh linked (lazybackup) entries first.
 // The refresh is TTL-gated, time-boxed, and falls back to the cached store.
 // After the first successful sync it runs detached, so a slow lazybackup never
@@ -35,9 +36,10 @@ program.hook('preAction', async (_thisCommand, actionCommand) => {
   if (commandName === 'about' || commandName === 'path') {
     return;
   }
-  initDB();
-  if (AUTO_SYNC_COMMANDS.has(commandName) && actionCommand.parent?.name() !== 'link') {
-    const { autoSyncForCli } = await import('./src/link/commands');
+  // Cheap gate: an unlinked store must not load the link/sync module graph
+  // (about 30 KiB across lazybackup, device key, sync, and commands).
+  if (AUTO_SYNC_COMMANDS.has(commandName) && actionCommand.parent?.name() !== 'link' && linkConfigured()) {
+    const { autoSyncForCli } = await import('./src/link/autoSync');
     // process.argv[1] is this CLI entry (index.ts in dev, dist/index.js once
     // built); bundled chunks cannot locate it from their own import.meta.url.
     await autoSyncForCli(jsonEnabled(actionCommand.opts().json === true), { entryPath: process.argv[1] });
@@ -468,7 +470,7 @@ program
 program
   .command('__sync', { hidden: true })
   .description('Internal: refresh linked connections in the background')
-  .action(async () => (await import('./src/link/commands')).backgroundSyncCommand());
+  .action(async () => (await import('./src/link/autoSync')).backgroundSyncCommand());
 
 program
   .command('path')
@@ -538,7 +540,9 @@ const isMainModule = (): boolean => {
     return false;
   }
   try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+    // Node resolves the entry (following npm bin symlinks) before loading it,
+    // so its module URL is already the real path. Only argv[1] needs resolving.
+    return realpathSync(entry) === fileURLToPath(import.meta.url);
   } catch {
     return false;
   }

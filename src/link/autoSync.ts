@@ -1,0 +1,78 @@
+import chalk from '../lib/color';
+import {
+  acquireSyncLock,
+  backgroundSyncEnabled,
+  isSyncLockFresh,
+  planCliAutoSync,
+  releaseSyncLock,
+  spawnBackgroundSync,
+} from './background';
+import { autoSyncDue } from './gate';
+
+/**
+ * CLI auto-sync orchestration.
+ *
+ * This module stays light: the sync/lazybackup/device-key graph is imported
+ * only when a refresh is actually due. Startup with a fresh TTL (or a link that
+ * just isn't due) never pays for it.
+ */
+
+export interface AutoSyncForCliOptions {
+  /**
+   * CLI entry to run as the detached `__sync` child. Required for background
+   * sync; without it the CLI keeps the old blocking refresh.
+   */
+  entryPath?: string;
+}
+
+/**
+ * preAction hook: refresh linked connections.
+ *
+ * Once the store has synced at least once, a due refresh runs in a detached
+ * child so commands read the cached store immediately. A first run (no
+ * `lastSyncAt` yet) still waits up to 3 s, so it is not unexpectedly empty.
+ * `SSHYA_LINK_BACKGROUND=0` restores the blocking behavior.
+ */
+export const autoSyncForCli = async (json: boolean, options: AutoSyncForCliOptions = {}): Promise<void> => {
+  const gate = autoSyncDue();
+  const plan = planCliAutoSync({
+    due: gate.due,
+    hasSynced: Boolean(gate.state.lastSyncAt),
+    backgroundEnabled: backgroundSyncEnabled(),
+    lockFresh: gate.due && isSyncLockFresh(),
+  });
+  if (plan.action === 'skip') {
+    return;
+  }
+  if (plan.action === 'background' && options.entryPath && spawnBackgroundSync(options.entryPath)) {
+    return;
+  }
+  const { autoSync } = await import('./sync');
+  await autoSync({
+    onError: err => {
+      if (!json && process.stderr.isTTY) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(chalk.grey(`sshya: lazybackup sync skipped (${message}); using cached connections.`));
+      }
+    },
+  });
+};
+
+/**
+ * Hidden `__sync` command run by the detached CLI child: one gated refresh,
+ * serialized by `link-sync.lock`. `autoSync()` never throws, and the lock is
+ * always released so a failed run cannot block the next one.
+ */
+export const backgroundSyncCommand = async (): Promise<void> => {
+  if (!acquireSyncLock()) {
+    return;
+  }
+  try {
+    const { autoSync } = await import('./sync');
+    await autoSync();
+  } catch {
+    // autoSync already swallows errors; never print from the background child.
+  } finally {
+    releaseSyncLock({ pid: process.pid });
+  }
+};

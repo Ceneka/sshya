@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { expandHomePath, getDbPath } from '../database';
+import { expandHomePath, getDbPath } from '../dbPath';
 
 /**
  * Maps a key path as lazybackup sees it (inside its container) to where the
