@@ -42,7 +42,9 @@
 - Deterministic `ControlPath` under `$XDG_RUNTIME_DIR/sshya-<uid>/pool` (falls back to the temp dir, 0700)
 - `ControlMaster=auto` + `ControlPersist` (default 300s, `SSHYA_CONTROL_PERSIST`)
 - Reuse is on for `run`/`test`/`copy`, off for `connect`; disabled with `SSHYA_REUSE=0` or `--no-reuse`
-- `sshya pool list|close` inspects or drops masters with `ssh -O check|exit`
+- `sshya pool list|close` inspects or drops masters with `ssh -O check|exit`; aliases that share a `ControlPath` are probed once and the result is replicated, with up to 8 probes in parallel and a 2 s timeout per probe (a wedged master costs ~2 s, not 3-5 s per alias)
+- `executeSshCommand()` settles on the client's `exit` after a 100 ms stdio drain. A `ControlMaster` can inherit the client's stdout/stderr and keep `close` from ever firing; when the drain expires the pipes are destroyed and the result resolves anyway. A timed-out client gets SIGTERM, then SIGKILL after 500 ms
+- A timeout or cancellation (and an external SIGINT/SIGTERM/SIGHUP, forwarded to the client's process group by the CLI) kills the local `ssh` client but, without a remote TTY, does not guarantee the remote command dies. The MCP server never installs the signal handlers
 
 ### Output and errors (`src/helpers/capture.ts`, `src/helpers/errors.ts`)
 - `ByteCapture` caps each stream, counts bytes/lines, preserves UTF-8 boundaries, and emits a truncation marker. Modes: `head`, `tail`, and `headtail` (first ~N/2 + last ~N/2, tail kept in a fixed-size ring buffer, cuts preferred at newline boundaries)
