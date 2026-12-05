@@ -65,13 +65,16 @@ export interface ResolveAliasOptions {
 }
 
 const ALIAS_MISS_SYNC_TIMEOUT_MS = 3_000;
+const ALIAS_MISS_BACKOFF_MS = 30_000;
 const ALIAS_MISS_FAILURE_BACKOFF_MS = 60_000;
 
 /**
  * One bounded, non-authorizing refresh when a command's alias is missing but a
- * lazybackup link is configured. Servers can be added in the web UI between
- * TTL windows; this picks the new alias up without making the caller retry by
- * hand. Never throws, so a failure falls through to the original not-found.
+ * lazybackup link is configured. This covers the gap where a due background
+ * sync has not finished yet; it does not bypass the TTL, so typos on a fresh
+ * store stay local. Its own 30 s backoff (also after success) stops a run of
+ * typos from hitting the network every time. Never throws, so a failure falls
+ * through to the original not-found.
  */
 export const syncLinkForAliasMiss = async (): Promise<boolean> => {
     try {
@@ -82,16 +85,25 @@ export const syncLinkForAliasMiss = async (): Promise<boolean> => {
         if (autoSyncDisabled()) {
             return false;
         }
-        // lazybackup failed moments ago: don't make every typo wait on it.
-        const state = readLinkState();
-        if (state.lastError && state.lastAttemptAt && Date.now() - state.lastAttemptAt < ALIAS_MISS_FAILURE_BACKOFF_MS) {
-            return false;
-        }
         const config = loadLinkConfig();
-        if (!config) {
+        // TTL 0 means auto-sync is off, and that includes this refresh.
+        if (!config || !config.ttlSeconds) {
             return false;
         }
-        await syncLink({ config, timeoutMs: ALIAS_MISS_SYNC_TIMEOUT_MS, authorize: 'off' });
+        const state = readLinkState();
+        const now = Date.now();
+        // Synced within the TTL: the alias is really missing, keep it local.
+        if (state.lastSyncAt && now - state.lastSyncAt < config.ttlSeconds * 1000) {
+            return false;
+        }
+        if (state.lastAliasMissAt && now - state.lastAliasMissAt < ALIAS_MISS_BACKOFF_MS) {
+            return false;
+        }
+        // lazybackup failed moments ago: don't make every typo wait on it.
+        if (state.lastError && state.lastAttemptAt && now - state.lastAttemptAt < ALIAS_MISS_FAILURE_BACKOFF_MS) {
+            return false;
+        }
+        await syncLink({ config, timeoutMs: ALIAS_MISS_SYNC_TIMEOUT_MS, authorize: 'off', aliasMiss: true });
         return true;
     } catch {
         return false;

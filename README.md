@@ -406,11 +406,15 @@ sshya link unset    # stop syncing; linked entries become local (--purge deletes
 ```
 
 Auto-sync is TTL-gated (`SSHYA_LINK_TTL`, 300 seconds by default). The first
-sync before a command waits up to 3 seconds so the list is not empty; after
-that, a due refresh runs in a detached child and commands read the cached store
-immediately (`SSHYA_LINK_BACKGROUND=0` restores the blocking behavior). If an
-alias is missing while a link is configured, sshya makes one extra foreground
-refresh (3-second timeout, no key authorization) and retries the lookup.
+sync before a command has a 3-second budget for fetching the server list so it
+is not empty; key authorization then has its own budget (up to 10 seconds), so
+the very first refresh can take ~13 seconds. After that, a due refresh runs in
+a detached child and commands read the cached store immediately
+(`SSHYA_LINK_BACKGROUND=0` restores the blocking behavior). If an alias is
+missing while a link is configured and the cached store is older than the TTL,
+sshya makes one extra foreground refresh (3-second deadline, no key
+authorization) and retries the lookup; `SSHYA_LINK_TTL=0` disables this too,
+and a 30-second backoff keeps repeated typos local.
 
 How it maps:
 
@@ -435,7 +439,8 @@ How it maps:
   target with the same alias is reported as a conflict and left untouched.
 - Servers deleted in lazybackup are removed locally on the next sync. Purely
   local connections are never touched.
-- Config lives next to the store in `link.json` (mode 0600).
+- Config lives next to the store in `link.json`, and sync history in
+  `link-state.json` (both written atomically, mode 0600).
 
 ### Troubleshooting
 
