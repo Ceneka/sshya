@@ -3,7 +3,6 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
-import { enableEscapeExit } from './src/helpers/escExit';
 import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
 import { linkConfigured } from './src/link/configured';
 
@@ -28,10 +27,6 @@ const resolveMainEntry = (): string | undefined => {
 };
 
 installPipeErrorHandlers();
-
-if (process.stdin.isTTY && process.stdout.isTTY) {
-  enableEscapeExit();
-}
 
 const rawArgs = process.argv.slice(2);
 const looksLikeBunShim = rawArgs[0] === 'bun' && rawArgs[1] === 'run';

@@ -13,11 +13,9 @@ import { failCommand, jsonEnabled } from './src/output';
 const version = pkg?.version ?? '1.0.0';
 
 // Startup hot path: only commander and the tiny helpers above are evaluated up
-// front. Interactive terminal setup is skipped entirely for piped runs.
-if (process.stdin.isTTY && process.stdout.isTTY) {
-  const { enableEscapeExit } = await import('./src/helpers/escExit');
-  enableEscapeExit();
-}
+// front. Interactive key handling lives inside the prompt helpers, never at
+// process level: a global raw-mode key listener would swallow Ctrl+C instead of
+// delivering SIGINT to run/connect/copy.
 
 const program = new Command();
 

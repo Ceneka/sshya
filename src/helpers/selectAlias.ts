@@ -2,7 +2,7 @@ import chalk from "../lib/color";
 import { fuzzySearch } from "../lib/fuzzy";
 import { getConnectionByAlias, getConnections, type Connection } from "../database";
 import { jsonEnabled } from "../output";
-import { enableEscapeExit } from "./escExit";
+import { isPromptCancellation, cancelPrompt } from "./promptCancel";
 
 const getAliasChoices = () => {
     return getConnections()
@@ -172,7 +172,6 @@ export async function selectAlias(message: string = "Select a connection"): Prom
     }
 
 
-    const cleanup = enableEscapeExit();
     try {
         // Inquirer is a heavy interactive-only dependency; load it only when a
         // human is actually about to be prompted.
@@ -196,7 +195,12 @@ export async function selectAlias(message: string = "Select a connection"): Prom
             },
         ]);
         return alias as string;
-    } finally {
-        cleanup();
+    } catch (error) {
+        // Ctrl+C / Esc reject with ExitPromptError after the prompt restored
+        // the terminal; report on stderr and exit 130.
+        if (isPromptCancellation(error)) {
+            cancelPrompt();
+        }
+        throw error;
     }
 }

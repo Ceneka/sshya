@@ -1,6 +1,6 @@
 import chalk from '../lib/color';
 import { getConnectionByAlias, updateConnection, type Connection } from '../database';
-import { enableEscapeExit } from '../helpers/escExit';
+import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
 import { selectAlias } from '../helpers/selectAlias';
 import { errorKindOf, jsonEnabled, printJson } from '../output';
 import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
@@ -117,7 +117,6 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
       process.exit(1);
     }
 
-    const cleanup = enableEscapeExit();
     try {
       const { prompt } = await import('../lib/prompts');
       const answers = await prompt([
@@ -197,8 +196,13 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
           process.exitCode = 1;
         }
       }
-    } finally {
-      cleanup();
+    } catch (error) {
+      // The prompt restored the terminal before rejecting. Ctrl+C / Esc is a
+      // cancellation (stderr + 130), not a command failure.
+      if (isPromptCancellation(error)) {
+        cancelPrompt();
+      }
+      throw error;
     }
     return;
   }
