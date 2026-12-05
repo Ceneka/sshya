@@ -537,7 +537,7 @@ describe('list_remote_dir', () => {
       expect(file).toMatchObject({ type: 'file', size: 11, mode: '640' });
       expect(file?.mtime).toBeGreaterThan(0);
 
-      expect(byName.get('conf.d')).toMatchObject({ type: 'dir' });
+      expect(byName.get('conf.d')).toMatchObject({ type: 'directory' });
       expect(byName.get('.env')).toMatchObject({ type: 'file' });
       expect(byName.get('link.conf')).toMatchObject({ type: 'symlink', target: 'app.conf' });
     });
@@ -1367,12 +1367,15 @@ describe('atomic write_remote_file', () => {
     expect(umaskIndex).toBeLessThan(writeIndex);
   });
 
-  test('creates a new atomic file private (0600)', async () => {
+  test('gives a new atomic file the default mode of the original umask', async () => {
     useLocalShell();
     const dir = workDir();
     seed('web', dir);
+    // The local "remote" shell inherits this process umask; restore it after.
+    const previousUmask = process.umask(0o022);
 
-    await withServer({}, async (client) => {
+    try {
+      await withServer({}, async (client) => {
       const result = await callJson<{ ok: boolean }>(client, 'write_remote_file', {
         alias: 'web',
         path: '.env',
@@ -1381,8 +1384,13 @@ describe('atomic write_remote_file', () => {
       });
 
       expect(result.isError).toBe(false);
-      expect(fs.statSync(path.join(dir, '.env')).mode & 0o777).toBe(0o600);
-    });
+      // 0666 & ~022: a web root file must stay readable, not silently 0600.
+      expect(fs.statSync(path.join(dir, '.env')).mode & 0o777).toBe(0o644);
+      expect(fs.readdirSync(dir).filter(name => name.includes('sshya-tmp'))).toEqual([]);
+      });
+    } finally {
+      process.umask(previousUmask);
+    }
   });
 
   test('keeps a 0600 file at 0600 across an atomic edit', async () => {
@@ -1411,8 +1419,9 @@ describe('atomic write_remote_file', () => {
     // clearly against a real sshd, so keep this at one. Fields are split with
     // parameter expansion because login shells such as zsh do not word-split
     // unquoted expansions.
+    // (A second `stat` only runs for a brand-new file, on the umask probe.)
     const command = buildAtomicWriteCommand({ target: '/srv/app.conf' });
-    expect(command.match(/stat -c /g)?.length).toBe(1);
+    expect(command.match(/stat -c '%a %u %g'/g)?.length).toBe(1);
     expect(command).toContain('__sshya_uid=${__sshya_rest%% *}');
     expect(command).not.toContain('set --');
   });
@@ -1581,7 +1590,7 @@ describe('remote shell portability', () => {
       expect(listed.isError).toBe(false);
       expect(listed.data.entries.map(entry => [entry.name, entry.type]).sort()).toEqual([
         ['app.conf', 'file'],
-        ['sub', 'dir'],
+        ['sub', 'directory'],
       ]);
 
       const tail = await callJson<ReadResult>(client, 'read_remote_file', {

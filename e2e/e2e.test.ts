@@ -1899,7 +1899,7 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
       expect([...byName.keys()].sort()).toEqual(['.env', 'app.conf', 'link.conf', 'nested']);
       expect(byName.get('app.conf')).toMatchObject({ type: 'file', size: 11, mode: '640' });
       expect(byName.get('app.conf')?.mtime).toBeGreaterThan(0);
-      expect(byName.get('nested')).toMatchObject({ type: 'dir' });
+      expect(byName.get('nested')).toMatchObject({ type: 'directory' });
       expect(byName.get('link.conf')).toMatchObject({ type: 'symlink', target: 'app.conf' });
       expectCompact(listed.text, listed.data as unknown as Record<string, unknown>, 'list dir');
 

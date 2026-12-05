@@ -210,7 +210,9 @@ export const buildAtomicWriteCommand = (options: AtomicWriteOptions): string => 
     'rm -f "$__sshya_tmp"',
     // Create the temp file private so a 0600 target (for example `.env`) is
     // never world-readable while it is being written. preserveMetadataLines
-    // restores the target's mode before the rename; a brand-new file stays 0600.
+    // restores the target's mode before the rename; a brand-new file gets the
+    // mode the caller's original umask would have given it.
+    '__sshya_umask=$(umask)',
     'umask 077',
   ];
 
@@ -255,6 +257,14 @@ const preserveMetadataLines = (modeOverride?: string): string[] => {
       ? `__sshya_mode=${quoteShellArg(modeOverride)}`
       : '__sshya_mode=${__sshya_meta%% *}',
     '[ -n "$__sshya_uid" ] && [ -n "$__sshya_gid" ] && chown "$__sshya_uid:$__sshya_gid" "$__sshya_tmp" 2>/dev/null || true',
+    // New file: no mode to copy. Derive the usual default (0666 & ~umask) from
+    // a probe created under the original umask; shell arithmetic cannot do it
+    // portably because zsh reads a leading 0 as decimal.
+    'if [ -z "$__sshya_mode" ] && [ -n "${__sshya_umask:-}" ]; then',
+    '__sshya_probe="$__sshya_tmp.m"',
+    '(umask "$__sshya_umask"; : > "$__sshya_probe") 2>/dev/null && __sshya_mode=$(stat -c \'%a\' "$__sshya_probe" 2>/dev/null || stat -f \'%Lp\' "$__sshya_probe" 2>/dev/null) || __sshya_mode=',
+    'rm -f "$__sshya_probe"',
+    'fi',
     '[ -n "$__sshya_mode" ] && chmod "$__sshya_mode" "$__sshya_tmp" 2>/dev/null || true',
   ];
 };
@@ -771,7 +781,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         '__sshya_sz=${__sshya_s%% *}',
         '__sshya_mt=${__sshya_rest%% *}',
         '__sshya_mode=${__sshya_rest#* }',
-        'if [ -L "$__sshya_f" ]; then __sshya_t=symlink; __sshya_tg=$(readlink "$__sshya_f" 2>/dev/null); elif [ -d "$__sshya_f" ]; then __sshya_t=dir; __sshya_tg=; elif [ -f "$__sshya_f" ]; then __sshya_t=file; __sshya_tg=; else __sshya_t=other; __sshya_tg=; fi',
+        'if [ -L "$__sshya_f" ]; then __sshya_t=symlink; __sshya_tg=$(readlink "$__sshya_f" 2>/dev/null); elif [ -d "$__sshya_f" ]; then __sshya_t=directory; __sshya_tg=; elif [ -f "$__sshya_f" ]; then __sshya_t=file; __sshya_tg=; else __sshya_t=other; __sshya_tg=; fi',
         'printf \'%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000\' "${__sshya_f##*/}" "$__sshya_t" "${__sshya_sz:--1}" "${__sshya_mt:--1}" "$__sshya_mode" "$__sshya_tg"',
         '__sshya_n=$((__sshya_n + 1))',
         '[ "$__sshya_n" -ge "$__sshya_limit" ] && break',
@@ -818,7 +828,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         const mtimeNumber = Number(mtime);
         const entry: (typeof entries)[number] = {
           name,
-          type: ['file', 'dir', 'symlink', 'other'].includes(type) ? type : 'other',
+          type: ['file', 'directory', 'symlink', 'other'].includes(type) ? type : 'other',
           ...(Number.isFinite(sizeNumber) && sizeNumber >= 0 ? { size: sizeNumber } : {}),
           ...(Number.isFinite(mtimeNumber) && mtimeNumber > 0 ? { mtime: mtimeNumber } : {}),
           ...(mode ? { mode } : {}),
