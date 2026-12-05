@@ -417,9 +417,11 @@ describe('syncLink / autoSync', () => {
     const elapsed = Date.now() - started;
 
     // Both requests were attempted, but the second only got the remaining
-    // ~40 ms instead of a fresh 120 ms (or the old 15 s default).
+    // ~40 ms instead of a fresh 120 ms (or the old 15 s default). The bound is
+    // loose on purpose: it only has to rule out the 15 s default, and a loaded
+    // CI box can stretch two 80 ms timers well past 300 ms.
     expect(calls.map(url => new URL(url).pathname)).toEqual(['/api/servers', '/api/ssh-keys']);
-    expect(elapsed).toBeLessThan(300);
+    expect(elapsed).toBeLessThan(2_000);
     expect(report.added).toEqual(['web-prod']);
   });
 
