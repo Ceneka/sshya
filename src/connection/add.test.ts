@@ -26,8 +26,9 @@ const nextDbPath = (connections?: Connection[]): string => {
   return file;
 };
 
+// A rejected add never writes, and read-only paths no longer create the store.
 const readDb = (file: string): Connection[] =>
-  JSON.parse(fs.readFileSync(file, 'utf8')) as Connection[];
+  fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')) as Connection[]) : [];
 
 const runCli = (args: string[], dbPath: string, env: Record<string, string> = {}) => {
   const childEnv: NodeJS.ProcessEnv = {
