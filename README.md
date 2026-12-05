@@ -107,6 +107,7 @@ Notes for scripting:
 | `SSHYA_CF_ACCESS_CLIENT_ID` / `SSHYA_CF_ACCESS_CLIENT_SECRET` | unset | Cloudflare Access service token for the link |
 | `SSHYA_LINK_TTL` | `300` | Seconds before auto-sync refreshes linked connections (`0` disables) |
 | `SSHYA_LINK_AUTO` | on | `0` disables auto-sync (manual `sshya sync` still works) |
+| `SSHYA_LINK_BACKGROUND` | on | `0` restores the old blocking refresh before CLI commands (after the first sync, auto-sync runs detached by default) |
 
 ### MCP client setup
 
@@ -398,11 +399,18 @@ sshya link set https://backup.example.com --token lb_xxx \
 # or pipe the token so it stays out of shell history
 pass lazybackup/token | sshya link set https://backup.example.com --token-stdin
 
-sshya sync          # pull now (also runs automatically every 5 min when used)
+sshya sync          # pull now (after the first sync, auto-sync also refreshes in the background)
 sshya link show     # URL, masked secrets, sshya key, last sync / last error
 sshya link revoke   # remove this machine's sshya key from every server, stop authorizing
 sshya link unset    # stop syncing; linked entries become local (--purge deletes them)
 ```
+
+Auto-sync is TTL-gated (`SSHYA_LINK_TTL`, 300 seconds by default). The first
+sync before a command waits up to 3 seconds so the list is not empty; after
+that, a due refresh runs in a detached child and commands read the cached store
+immediately (`SSHYA_LINK_BACKGROUND=0` restores the blocking behavior). If an
+alias is missing while a link is configured, sshya makes one extra foreground
+refresh (3-second timeout, no key authorization) and retries the lookup.
 
 How it maps:
 

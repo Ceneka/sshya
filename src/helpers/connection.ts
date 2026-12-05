@@ -3,6 +3,7 @@ import { expandHomePath, getConnectionByAlias, recordConnectionUsage } from "../
 import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand } from "./ssh";
 import { buildRemoteCommand } from "./shell";
 import { jsonEnabled, printJson } from "../output";
+import { syncLinkForAliasMiss } from "./selectAlias";
 
 export interface PrintOptions {
   json?: boolean;
@@ -18,7 +19,10 @@ export async function printConnectionsPrompt(alias?: string, options: PrintOptio
     }
     process.exit(1);
   }
-  const connection = getConnectionByAlias(alias);
+  let connection = getConnectionByAlias(alias);
+  if (!connection && await syncLinkForAliasMiss()) {
+    connection = getConnectionByAlias(alias);
+  }
   if (!connection) {
     if (json) {
       printJson({ ok: false, error: `Alias not found: ${alias}` });

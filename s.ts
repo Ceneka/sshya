@@ -1,9 +1,31 @@
 #!/usr/bin/env bun
 
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
 import { initDB } from './src/database';
 import { enableEscapeExit } from './src/helpers/escExit';
 import { autoSyncForCli } from './src/link/commands';
+
+/**
+ * The sibling main CLI entry (`index.ts` in dev, `dist/index.js` once built),
+ * used for the detached background sync. Resolved here rather than inside the
+ * link module because bundled code can land in a `dist/` chunk whose own
+ * `import.meta.url` does not point at the entry.
+ */
+const resolveMainEntry = (): string | undefined => {
+  for (const candidate of ['./index.ts', './index.js']) {
+    try {
+      const file = fileURLToPath(new URL(candidate, import.meta.url));
+      if (existsSync(file)) {
+        return file;
+      }
+    } catch {
+      // Keep trying the other candidate; fall back to foreground sync.
+    }
+  }
+  return undefined;
+};
 
 if (process.stdin.isTTY && process.stdout.isTTY) {
   enableEscapeExit();
@@ -21,6 +43,6 @@ if (arg === '-h' || arg === '--help') {
 }
 
 initDB();
-await autoSyncForCli(false);
+await autoSyncForCli(false, { entryPath: resolveMainEntry() });
 
 await connectConnectionPrompt(arg);

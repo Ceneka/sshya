@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { findAliasSuggestions, resolveAliasForCommand } from './selectAlias';
+import { saveLinkConfig } from '../link/config';
 
 let previousDb: string | undefined;
 let previousJson: string | undefined;
@@ -116,5 +117,82 @@ describe('resolveAliasForCommand', () => {
     const suggestions = await findAliasSuggestions('prod', 3);
 
     expect(suggestions).toHaveLength(3);
+  });
+});
+
+describe('resolveAliasForCommand with a lazybackup link', () => {
+  let previousAuto: string | undefined;
+
+  beforeEach(() => {
+    previousAuto = process.env.SSHYA_LINK_AUTO;
+    delete process.env.SSHYA_LINK_AUTO;
+  });
+
+  afterEach(() => {
+    if (previousAuto === undefined) {
+      delete process.env.SSHYA_LINK_AUTO;
+    } else {
+      process.env.SSHYA_LINK_AUTO = previousAuto;
+    }
+  });
+
+  const jsonResponse = (body: unknown): Response =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  test('a missing alias triggers one foreground sync and retries', async () => {
+    writeStore(['mine']);
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok', ttlSeconds: 300 });
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requests.push(url);
+      if (url.endsWith('/api/servers')) {
+        return jsonResponse([{
+          id: 's1',
+          name: 'New Server',
+          host: '10.0.0.2',
+          username: 'root',
+          authType: 'key',
+          systemKeyPath: null,
+        }]);
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const result = await resolveAliasForCommand('new-server', { json: true });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        throw new Error('expected the alias-miss sync to add the connection');
+      }
+      expect(result.alias).toBe('new-server');
+      expect(result.connection.host).toBe('10.0.0.2');
+      expect(result.fuzzy).toBe(false);
+      expect(requests.filter(url => url.endsWith('/api/servers'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('a failed sync falls through to the original not-found result', async () => {
+    writeStore(['mine']);
+    saveLinkConfig({ url: 'http://127.0.0.1:9', token: 'tok' });
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw new Error('offline');
+    }) as unknown as typeof fetch;
+
+    try {
+      const result = await resolveAliasForCommand('new-server', { json: true });
+
+      expect(result.ok).toBe(false);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

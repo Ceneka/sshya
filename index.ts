@@ -24,6 +24,8 @@ const program = new Command();
 // `--help`, and a bare `sshya` must not create or rewrite the database.
 // Commands that read connections refresh linked (lazybackup) entries first.
 // The refresh is TTL-gated, time-boxed, and falls back to the cached store.
+// After the first successful sync it runs detached, so a slow lazybackup never
+// delays the command; see src/link/background.ts.
 const AUTO_SYNC_COMMANDS = new Set([
   'connect', 'run', 'copy', 'print', 'show', 'list', 'remove', 'update', 'test', 'doctor', 'export', 'fzf',
 ]);
@@ -36,7 +38,9 @@ program.hook('preAction', async (_thisCommand, actionCommand) => {
   initDB();
   if (AUTO_SYNC_COMMANDS.has(commandName) && actionCommand.parent?.name() !== 'link') {
     const { autoSyncForCli } = await import('./src/link/commands');
-    await autoSyncForCli(jsonEnabled(actionCommand.opts().json === true));
+    // process.argv[1] is this CLI entry (index.ts in dev, dist/index.js once
+    // built); bundled chunks cannot locate it from their own import.meta.url.
+    await autoSyncForCli(jsonEnabled(actionCommand.opts().json === true), { entryPath: process.argv[1] });
   }
 });
 
@@ -458,6 +462,13 @@ program
   .description('Pull servers from the linked lazybackup instance now')
   .option('--json', 'Machine-readable JSON output')
   .action(async (options: { json?: boolean }) => (await import('./src/link/commands')).syncCommand(options));
+
+// Internal: the detached auto-sync child. Deliberately hidden and absent from
+// AUTO_SYNC_COMMANDS so it never recurses into another preAction sync.
+program
+  .command('__sync', { hidden: true })
+  .description('Internal: refresh linked connections in the background')
+  .action(async () => (await import('./src/link/commands')).backgroundSyncCommand());
 
 program
   .command('path')
