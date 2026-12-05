@@ -5,6 +5,7 @@ import { expandHomePath, getConnectionByAlias, recordConnectionUsage, type Conne
 import { ByteCapture, defaultMaxOutputBytes } from '../helpers/capture';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
+import { installSignalForwarding } from '../helpers/signals';
 import { buildSshOptionArgs, type HostKeyChecking } from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
 import { jsonEnabled, printJson } from '../output';
@@ -22,6 +23,11 @@ export interface CopyOptions {
     reuse?: boolean;
     /** First-contact host key policy. */
     hostKeyChecking?: HostKeyChecking;
+    /**
+     * Forward SIGINT/SIGTERM/SIGHUP to the scp process group while it runs.
+     * CLI-only: the MCP server must never install these handlers.
+     */
+    forwardSignals?: boolean;
 }
 
 interface NormalizedCopyArgs {
@@ -199,6 +205,13 @@ export const executeCopy = (
         let settled = false;
         let spawnError: string | undefined;
 
+        // scp runs detached so a timeout can kill its whole process group.
+        // CLI runs opt in to relaying Ctrl+C/SIGTERM so it cannot outlive
+        // sshya; the MCP server must never install process-level handlers.
+        const uninstallSignals = options.forwardSignals === true
+            ? installSignalForwarding(killChild)
+            : undefined;
+
         child.stdout?.on('data', (chunk: Buffer | string) => {
             stdoutCapture.write(chunk);
         });
@@ -232,6 +245,7 @@ export const executeCopy = (
             settled = true;
             if (killTimer) clearTimeout(killTimer);
             if (forceKillTimer) clearTimeout(forceKillTimer);
+            uninstallSignals?.();
             const ok = exitCode === 0 && !timedOut;
             const stderr = stderrCapture.text();
             const failure = spawnError
@@ -342,6 +356,9 @@ export async function copyConnectionPrompt(
             timeoutMs: options.timeoutMs,
             reuse: options.reuse,
             hostKeyChecking: options.hostKeyChecking,
+            // The CLI owns the terminal: relay Ctrl+C / SIGTERM to the detached
+            // scp client instead of leaving it running.
+            forwardSignals: true,
         },
         json ? 'capture' : 'inherit',
     );

@@ -4,6 +4,7 @@ import { recordConnectionUsage, type Connection } from '../database';
 import { ByteCapture, defaultMaxOutputBytes, type CaptureMode } from '../helpers/capture';
 import { controlSocketStat, reuseEnabled } from '../helpers/control';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
+import { installSignalForwarding } from '../helpers/signals';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { buildRemoteCommandLine, buildSshArgs, type HostKeyChecking } from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
@@ -130,72 +131,6 @@ const SIGTERM_GRACE_MS = 500;
 
 /** Last-resort settle delay after SIGKILL if the child never emits `exit`. */
 const KILL_SETTLE_MS = 500;
-
-const FORWARDED_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
-
-const signalExitCode = (signal: NodeJS.Signals): number => {
-  switch (signal) {
-    case 'SIGHUP':
-      return 129;
-    case 'SIGINT':
-      return 130;
-    case 'SIGTERM':
-      return 143;
-    default:
-      return 128;
-  }
-};
-
-/**
- * Install process-wide handlers that relay a terminal signal to the ssh
- * client's process group. The client runs detached (its own group), so without
- * this a Ctrl+C kills sshya but leaves ssh and the remote command running.
- *
- * The handler re-raises the signal once it has forwarded it, which preserves
- * the conventional shell exit (130 for SIGINT, 143 for SIGTERM, ...).
- */
-const installSignalForwarding = (
-  killChild: (signal: NodeJS.Signals) => void,
-): (() => void) => {
-  if (process.platform === 'win32') {
-    return () => {};
-  }
-
-  const handlers = new Map<NodeJS.Signals, () => void>();
-  let installed = true;
-
-  const uninstall = (): void => {
-    if (!installed) {
-      return;
-    }
-    installed = false;
-    for (const [signal, handler] of handlers) {
-      process.removeListener(signal, handler);
-    }
-    handlers.clear();
-  };
-
-  for (const signal of FORWARDED_SIGNALS) {
-    const handler = (): void => {
-      // Forward first, then restore the default disposition by re-raising.
-      killChild(signal);
-      uninstall();
-      // If another handler swallows the re-raised signal, do not hang forever.
-      setTimeout(() => {
-        process.exit(signalExitCode(signal));
-      }, 1000);
-      try {
-        process.kill(process.pid, signal);
-      } catch {
-        process.exit(signalExitCode(signal));
-      }
-    };
-    handlers.set(signal, handler);
-    process.on(signal, handler);
-  }
-
-  return uninstall;
-};
 
 const resolveSshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh';
 

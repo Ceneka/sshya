@@ -684,6 +684,19 @@ describe('lifecycle', () => {
     expect(result.rawModes).toContain(false);
   });
 
+  test('Esc rejects with ExitPromptError and restores cursor/raw mode', async () => {
+    const result = await runPrompt<string>(
+      select as AnyPromptFn,
+      { message: 'Pick', choices: ['one', 'two'] },
+      ['\u001B'],
+    );
+
+    expect(result.error).toBeInstanceOf(ExitPromptError);
+    expect(result.output).toContain('\u001B[?25h');
+    expect(result.input.isRaw).toBe(false);
+    expect(result.rawModes).toContain(false);
+  });
+
   test('aborting the signal rejects with AbortPromptError', async () => {
     const stdin = new FakeInput();
     const output = new FakeOutput();

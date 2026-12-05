@@ -2,6 +2,7 @@ import chalk from '../lib/color';
 import { spawn } from 'child_process';
 import { connectConnectionPrompt } from '../connection/connect';
 import { getConnections } from '../database';
+import { cancelPrompt } from './promptCancel';
 
 const FZF_ARGS = [
     '--with-nth=1,2',
@@ -22,15 +23,24 @@ export async function runFzfLauncher(): Promise<void> {
         .map((c) => `${c.alias}\t${c.user}@${c.host}`)
         .join('\n');
 
-    const alias = await pickAliasWithFzf(input);
-    if (!alias) {
+    const result = await pickAliasWithFzf(input);
+    if (result.cancelled) {
+        cancelPrompt();
+    }
+    if (!result.alias) {
         process.exit(0);
     }
 
-    await connectConnectionPrompt(alias);
+    await connectConnectionPrompt(result.alias);
 }
 
-function pickAliasWithFzf(input: string): Promise<string | undefined> {
+interface FzfSelection {
+    alias?: string;
+    /** fzf exits 130 on Esc/Ctrl+C. */
+    cancelled: boolean;
+}
+
+function pickAliasWithFzf(input: string): Promise<FzfSelection> {
     return new Promise((resolve) => {
         const child = spawn('fzf', FZF_ARGS, { stdio: ['pipe', 'pipe', 'inherit'] });
 
@@ -54,14 +64,18 @@ function pickAliasWithFzf(input: string): Promise<string | undefined> {
         child.stdin.write(input);
         child.stdin.end();
 
-        child.on('close', (code) => {
+        child.on('close', (code, signal) => {
+            if (code === 130 || signal === 'SIGINT') {
+                resolve({ cancelled: true });
+                return;
+            }
             if (code !== 0) {
-                resolve(undefined);
+                resolve({ cancelled: false });
                 return;
             }
 
             const alias = stdout.trim().split('\t')[0];
-            resolve(alias || undefined);
+            resolve({ alias: alias || undefined, cancelled: false });
         });
     });
 }

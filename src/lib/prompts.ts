@@ -770,9 +770,11 @@ class PromptSession<T> {
         return;
       }
       try {
-        // Ctrl+C may arrive as a keypress without readline's SIGINT on some
-        // runtimes; handle it defensively.
-        if (key?.ctrl && key.name === 'c') {
+        // Esc and Ctrl+C cancel the prompt. Ctrl+C may arrive as a keypress
+        // without readline's SIGINT on some runtimes; handle it defensively.
+        // Callers turn ExitPromptError into "Cancelled by user." on stderr and
+        // exit 130 after cleanup() has restored the terminal.
+        if (key?.name === 'escape' || (key?.ctrl && key.name === 'c')) {
           this.fail(new ExitPromptError());
           return;
         }
@@ -787,8 +789,8 @@ class PromptSession<T> {
     this.keyInput.on('keypress', onKeypress);
     this.cleanupTasks.push(() => this.keyInput.removeListener('keypress', onKeypress));
 
-    // escExit calls process.exit() straight from its own keypress handler, so
-    // the prompt never rejects. Put the terminal back before the process dies.
+    // A process.exit() from another handler can run while the prompt is open.
+    // Put the terminal back before the process dies.
     const onProcessExit = (): void => {
       try {
         this.output.write(cursorShow);

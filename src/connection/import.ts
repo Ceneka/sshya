@@ -1,7 +1,7 @@
 import chalk from '../lib/color';
 import fs from 'fs';
 import { addConnection, getConnectionByAlias, updateConnection } from '../database';
-import { enableEscapeExit } from '../helpers/escExit';
+import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
 import { jsonEnabled, printJson } from '../output';
 import { loadConnectionSchema, type ConnectionInput } from '../schema';
 
@@ -135,7 +135,6 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
         console.log(`Found ${connectionsToImport.length} connections to import.`);
     }
 
-    const cleanup = strategy === 'ask' ? enableEscapeExit() : () => {};
     try {
         for (const parsedConn of valid) {
             const existingConn = getConnectionByAlias(parsedConn.alias);
@@ -195,10 +194,13 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
             summary.imported++;
         }
     } catch (err) {
+        // Ctrl+C / Esc must exit 130 with a stderr notice, not become an
+        // import summary error.
+        if (isPromptCancellation(err)) {
+            cancelPrompt();
+        }
         summary.ok = false;
         summary.errors.push(err instanceof Error ? err.message : String(err));
-    } finally {
-        cleanup();
     }
 
     if (summary.invalid > 0) {
