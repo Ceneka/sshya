@@ -853,6 +853,68 @@ describe('MCP actionable errors', () => {
   });
 });
 
+describe('MCP store failures', () => {
+  test('a corrupt store becomes a structured store_invalid failResult', async () => {
+    seed([{ alias: 'web' }]);
+    fs.writeFileSync(process.env.SSHYA_DB!, '{}');
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ToolError>(client, 'list_connections');
+      expect(result.isError).toBe(true);
+      expect(result.data.errorKind).toBe('store_invalid');
+      expect(result.data.error).toContain('sshm-');
+    });
+  });
+
+  test('import_connections detects duplicate aliases instead of ok:true', async () => {
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        ok: boolean;
+        imported: string[];
+        invalid: Array<{ errorKind?: string }>;
+      }>(client, 'import_connections', {
+        connections: [
+          { alias: 'dup', user: 'u', host: 'one.example.test' },
+          { alias: 'dup', user: 'u', host: 'two.example.test' },
+        ],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.data.ok).toBe(false);
+      expect(result.data.imported).toEqual(['dup']);
+      expect(result.data.invalid.some(issue => issue.errorKind === 'duplicate')).toBe(true);
+      expect(getConnectionByAlias('dup')?.host).toBe('one.example.test');
+    });
+  });
+
+  test('overwrite keeps fields the import entry omits', async () => {
+    upsertConnection({
+      alias: 'web',
+      user: 'tester',
+      host: 'web.example.test',
+      key_path: '/keys/k',
+      port: '2222',
+      remote_path: '/srv/app',
+    });
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ ok: boolean }>(client, 'import_connections', {
+        connections: [{ alias: 'web', user: 'tester', host: 'new.example.test' }],
+        overwrite: true,
+      });
+      expect(result.isError).toBe(false);
+      expect(result.data.ok).toBe(true);
+    });
+
+    expect(getConnectionByAlias('web')).toMatchObject({
+      host: 'new.example.test',
+      key_path: '/keys/k',
+      port: '2222',
+      remote_path: '/srv/app',
+    });
+  });
+});
+
 describe('MCP robustness', () => {
   test('survives a large inline stdin when the remote command exits before reading it', async () => {
     process.env.SSHYA_SSH_BIN = writeScript('ssh-exit-early.sh', "printf 'done\\n'; exit 0");

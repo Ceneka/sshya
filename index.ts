@@ -7,7 +7,8 @@ import pkg from './package.json' with { type: "json" };
 import { parseByteSize, type CaptureMode } from './src/helpers/capture';
 import type { HostKeyChecking } from './src/helpers/ssh';
 import { linkConfigured } from './src/link/configured';
-import { jsonEnabled } from './src/output';
+import { jsonEnabled, printJson } from './src/output';
+import { isStoreError } from './src/storeError';
 
 const version = pkg?.version ?? '1.0.0';
 
@@ -21,8 +22,9 @@ if (process.stdin.isTTY && process.stdout.isTTY) {
 const program = new Command();
 
 // The store opens lazily inside the command module: `readDB()` tolerates a
-// missing file and `writeDB()` creates the directory, so `--version`, `--help`,
-// a bare `sshya`, and read-only commands never initialize or rewrite it.
+// missing file and the atomic writer creates the directory, so `--version`,
+// `--help`, a bare `sshya`, and read-only commands never initialize or rewrite
+// it.
 // Commands that read connections refresh linked (lazybackup) entries first.
 // The refresh is TTL-gated, time-boxed, and falls back to the cached store.
 // After the first successful sync it runs detached, so a slow lazybackup never
@@ -515,7 +517,32 @@ async function runFromProcess() {
   const userArgs = normalizeUserArgs(rawArgs);
   // Reconstruct argv array expected by commander: [node, script, ...userArgs]
   const argvForCommander: string[] = [process.argv[0] ?? '', process.argv[1] ?? '', ...userArgs];
-  await program.parseAsync(argvForCommander);
+  try {
+    await program.parseAsync(argvForCommander);
+  } catch (err) {
+    // A corrupt/busy/read-only store is a user-facing condition, not a crash:
+    // print the path and the fix instead of a stack trace.
+    if (!isStoreError(err)) {
+      throw err;
+    }
+    const json = jsonEnabled() || userArgs.includes('--json');
+    const payload = {
+      ok: false,
+      errorKind: err.errorKind,
+      error: err.message,
+      ...(err.hint ? { hint: err.hint } : {}),
+    };
+    if (json) {
+      printJson(payload);
+    } else {
+      const { default: chalk } = await import('./src/lib/color');
+      console.error(chalk.red(`sshya: ${err.message}`));
+      if (err.hint) {
+        console.error(chalk.grey(err.hint));
+      }
+    }
+    process.exitCode = 1;
+  }
 }
 
 /**

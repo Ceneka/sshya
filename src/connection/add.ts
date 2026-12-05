@@ -3,6 +3,7 @@ import { getConnectionByAlias, upsertConnection, type Connection } from '../data
 import { enableEscapeExit } from '../helpers/escExit';
 import { jsonEnabled, printJson } from '../output';
 import { loadConnectionSchema } from '../schema';
+import { isStoreError } from '../storeError';
 import { testConnection } from './test';
 
 export interface AddOptions {
@@ -215,9 +216,16 @@ const saveConnection = async (
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (json) {
-      printJson({ ok: false, error: message });
+      printJson({
+        ok: false,
+        error: message,
+        ...(isStoreError(err) ? { errorKind: err.errorKind, ...(err.hint ? { hint: err.hint } : {}) } : {}),
+      });
     } else {
       console.error(chalk.red(message));
+      if (isStoreError(err) && err.hint) {
+        console.error(chalk.grey(err.hint));
+      }
     }
     process.exitCode = 1;
     return undefined;

@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
 import { enableEscapeExit } from './src/helpers/escExit';
 import { linkConfigured } from './src/link/configured';
+import { jsonEnabled } from './src/output';
+import { isStoreError } from './src/storeError';
 
 /**
  * The sibling main CLI entry (`index.ts` in dev, `dist/index.js` once built),
@@ -47,4 +49,21 @@ if (linkConfigured()) {
   await autoSyncForCli(false, { entryPath: resolveMainEntry() });
 }
 
-await connectConnectionPrompt(arg);
+try {
+  await connectConnectionPrompt(arg);
+} catch (err) {
+  if (!isStoreError(err)) {
+    throw err;
+  }
+  const { default: chalk } = await import('./src/lib/color');
+  if (jsonEnabled()) {
+    const { printJson } = await import('./src/output');
+    printJson({ ok: false, errorKind: err.errorKind, error: err.message, ...(err.hint ? { hint: err.hint } : {}) });
+  } else {
+    console.error(chalk.red(`sshya: ${err.message}`));
+    if (err.hint) {
+      console.error(chalk.grey(err.hint));
+    }
+  }
+  process.exitCode = 1;
+}

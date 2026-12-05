@@ -22,6 +22,13 @@ export const getSyncLockPath = (): string => path.join(path.dirname(getDbPath())
 interface SyncLockInfo {
   pid?: number;
   at?: number;
+  nonce?: string;
+}
+
+/** The caller that owns a lock, so release can prove it is still the owner. */
+export interface SyncLockOwner {
+  pid: number;
+  nonce: string;
 }
 
 const readLockInfo = (file: string): SyncLockInfo => {
@@ -35,10 +42,11 @@ const readLockInfo = (file: string): SyncLockInfo => {
     return {};
   }
   try {
-    const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown };
+    const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown; nonce?: unknown };
     return {
       ...(typeof parsed.pid === 'number' ? { pid: parsed.pid } : {}),
       ...(typeof parsed.at === 'number' ? { at: parsed.at } : {}),
+      ...(typeof parsed.nonce === 'string' && parsed.nonce ? { nonce: parsed.nonce } : {}),
     };
   } catch {
     // Tolerate a plain "<pid> <timestamp>" lock (or a partially written one).
@@ -58,61 +66,154 @@ const statMtime = (file: string): number | undefined => {
   }
 };
 
-/** True when a live background sync holds the lock (or left a fresh lock). */
+const pidIsAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+let nonceCounter = 0;
+const makeNonce = (): string =>
+  `${process.pid.toString(36)}-${Date.now().toString(36)}-${(nonceCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+/**
+ * True when a live background sync holds the lock. A lock left by a dead
+ * process is stale immediately, even inside the 60 s window; the age check
+ * still covers a wedged process that never exits.
+ */
 export const isSyncLockFresh = (options: { now?: number; file?: string } = {}): boolean => {
   const file = options.file ?? getSyncLockPath();
   const mtime = statMtime(file);
   if (mtime === undefined) {
     return false;
   }
-  const at = readLockInfo(file).at ?? mtime;
+  const info = readLockInfo(file);
+  if (info.pid !== undefined && !pidIsAlive(info.pid)) {
+    return false;
+  }
+  const at = info.at ?? mtime;
   return (options.now ?? Date.now()) - at < SYNC_LOCK_STALE_MS;
 };
 
 /**
- * Take the lock for the background child. Stale locks (a killed child) are
- * removed and retried once; a fresh lock means another sync is running.
+ * Move a stale lock out of the way. The exact content read twice must match
+ * before the rename, so a lock another process just created is never stolen.
  */
-export const acquireSyncLock = (options: { now?: number; file?: string } = {}): boolean => {
+const stealSyncLock = (file: string, now: number): boolean => {
+  let first: string;
+  try {
+    first = fs.readFileSync(file, 'utf8');
+  } catch {
+    return true;
+  }
+  if (isSyncLockFresh({ now, file })) {
+    return false;
+  }
+  let second: string;
+  try {
+    second = fs.readFileSync(file, 'utf8');
+  } catch {
+    return true;
+  }
+  if (first !== second) {
+    return false;
+  }
+  const grave = `${file}.stale.${makeNonce()}`;
+  try {
+    fs.renameSync(file, grave);
+  } catch {
+    return false;
+  }
+  try {
+    fs.rmSync(grave, { force: true });
+  } catch {
+    // Best effort.
+  }
+  return true;
+};
+
+/**
+ * Take the lock and return its nonce. Stale locks (a killed child, or a dead
+ * pid inside the freshness window) are removed and retried; a fresh lock means
+ * another sync is running.
+ */
+export const acquireSyncLockOwner = (
+  options: { now?: number; file?: string } = {},
+): SyncLockOwner | undefined => {
   const file = options.file ?? getSyncLockPath();
   const now = options.now ?? Date.now();
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
   } catch {
-    return false;
+    return undefined;
   }
   for (let attempt = 0; attempt < 2; attempt++) {
+    const nonce = makeNonce();
     try {
       const fd = fs.openSync(file, 'wx', 0o600);
       try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: now }));
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: now, nonce }));
       } finally {
         fs.closeSync(fd);
       }
-      return true;
+      return { pid: process.pid, nonce };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        return false;
+        return undefined;
       }
       if (isSyncLockFresh({ now, file })) {
-        return false;
+        return undefined;
       }
-      try {
-        fs.rmSync(file, { force: true });
-      } catch {
-        return false;
+      if (!stealSyncLock(file, now)) {
+        return undefined;
       }
     }
   }
-  return false;
+  return undefined;
+};
+
+/** Kept for callers/tests that only need a boolean. */
+export const acquireSyncLock = (options: { now?: number; file?: string } = {}): boolean =>
+  acquireSyncLockOwner(options) !== undefined;
+
+/**
+ * Wait for a running background sync to finish, then take the lock. Commands
+ * that change the link config or call lazybackup (`link set|unset|key|revoke`,
+ * explicit `sync`) use this so an in-flight child cannot write after them.
+ */
+export const acquireSyncLockWait = async (
+  options: { timeoutMs?: number; file?: string } = {},
+): Promise<SyncLockOwner | undefined> => {
+  const deadline = Date.now() + (options.timeoutMs ?? 15_000);
+  for (;;) {
+    const owner = acquireSyncLockOwner({ file: options.file });
+    if (owner) {
+      return owner;
+    }
+    if (Date.now() >= deadline) {
+      return undefined;
+    }
+    await new Promise<void>(resolve => {
+      setTimeout(resolve, 100);
+    });
+  }
 };
 
 /** Release the lock, but never remove one another process has taken over. */
-export const releaseSyncLock = (options: { file?: string; pid?: number } = {}): void => {
+export const releaseSyncLock = (options: { file?: string; pid?: number; nonce?: string } = {}): void => {
   const file = options.file ?? getSyncLockPath();
-  if (options.pid !== undefined) {
-    const owner = readLockInfo(file).pid;
-    if (owner !== undefined && owner !== options.pid) {
+  const owner = readLockInfo(file);
+  if (options.nonce !== undefined) {
+    if (owner.nonce !== options.nonce) {
+      return;
+    }
+  } else if (options.pid !== undefined) {
+    // A lock with no owner information is never assumed to be ours.
+    if (owner.pid !== options.pid) {
       return;
     }
   }
