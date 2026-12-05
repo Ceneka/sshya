@@ -423,6 +423,51 @@ describe('syncLink key authorization', () => {
     expect(lb.authorizeCalls().length).toBeGreaterThan(calls);
   });
 
+  test('auto-sync skips authorization failures for 24 h; explicit sync retries and clears them', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok', ttlSeconds: 1 });
+    const failing = lazybackup(() => jsonResponse({ error: 'Permission denied writing authorized_keys' }, { status: 502 }));
+    await syncLink({ fetchImpl: failing.fetchImpl });
+    expect(Object.keys(readLinkState().authorizeFailures ?? {}).sort()).toEqual(['v1', 'v2']);
+
+    const statePath = path.join(tempDir, 'link-state.json');
+    const state = readLinkState();
+    const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
+    fs.writeFileSync(statePath, JSON.stringify({
+      ...state,
+      lastSyncAt: 0,
+      lastAttemptAt: twoHoursAgo,
+      authorizeFailures: {
+        v1: { at: twoHoursAgo, error: 'Permission denied' },
+        v2: { at: twoHoursAgo, error: 'Permission denied' },
+      },
+    }));
+
+    // Younger than 24 h: auto-sync fetches servers but does not retry authorization.
+    const calls = failing.authorizeCalls().length;
+    expect(await autoSync({ fetchImpl: failing.fetchImpl })).toBeDefined();
+    expect(failing.authorizeCalls().length).toBe(calls);
+
+    // Older than 24 h: auto-sync retries.
+    const dayAgo = Date.now() - 25 * 60 * 60_000;
+    fs.writeFileSync(statePath, JSON.stringify({
+      ...readLinkState(),
+      lastSyncAt: 0,
+      lastAttemptAt: dayAgo,
+      authorizeFailures: {
+        v1: { at: dayAgo, error: 'Permission denied' },
+        v2: { at: dayAgo, error: 'Permission denied' },
+      },
+    }));
+    await autoSync({ fetchImpl: failing.fetchImpl });
+    expect(failing.authorizeCalls().length).toBeGreaterThan(calls);
+
+    // An explicit sync ignores the backoff, and success clears the records.
+    const working = lazybackup(() => jsonResponse({ ok: true, status: 'added' }));
+    const report = await syncLink({ fetchImpl: working.fetchImpl });
+    expect(report.authorized).toEqual(['vault-one', 'vault-two']);
+    expect(readLinkState().authorizeFailures).toBeUndefined();
+  });
+
   test('an old lazybackup that blocks read_only tokens is reported as unsupported', async () => {
     saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
     const lb = lazybackup(() => jsonResponse({ error: 'API token is read_only' }, { status: 403 }));

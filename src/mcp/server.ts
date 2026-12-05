@@ -19,7 +19,17 @@ import { executeCopy } from '../connection/copy';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { testConnection } from '../connection/test';
 import { loadConnectionSchema } from '../schema';
-import { autoSync } from '../link/sync';
+import { readLinkState } from '../link/config';
+import { autoSync as runAutoSync } from '../link/sync';
+
+// One refresh at a time: list_connections and the timer share the in-flight sync.
+let autoSyncInFlight: Promise<unknown> | undefined;
+const autoSync = (): Promise<unknown> => {
+  autoSyncInFlight ??= runAutoSync().finally(() => {
+    autoSyncInFlight = undefined;
+  });
+  return autoSyncInFlight;
+};
 import { CallLog, FEEDBACK_NOTE, instrumentToolCalls, registerReportTool } from './feedback';
 import { registerFileTools, buildAtomicWriteCommand } from './fileTools';
 import { resolveMcpPolicy, type McpPolicy, type McpPolicyOptions } from './policy';
@@ -196,7 +206,14 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       annotations: { readOnlyHint: true },
     },
     async () => {
-      await autoSync();
+      // The server is long-lived: after the first sync, refresh in-process
+      // without making an agent wait on the network. The 60 s timer does the
+      // same thing; a never-synced store still waits so the first list is full.
+      if (readLinkState().lastSyncAt) {
+        void autoSync();
+      } else {
+        await autoSync();
+      }
       return ok(listAllowedConnections(policy).map(serializeConnectionSummary));
     },
   );

@@ -16,7 +16,15 @@ import fs from 'fs';
 import { expandHomePath } from '../database';
 import { getDeviceKeyPath, readDeviceKey } from './deviceKey';
 import { fetchLazybackupSnapshot, LinkFetchError, updateAuthorizedKey, type LazybackupSshKey } from './lazybackup';
-import { autoSync, syncLink, type SyncReport } from './sync';
+import { autoSync, autoSyncDue, syncLink, type SyncReport } from './sync';
+import {
+  acquireSyncLock,
+  backgroundSyncEnabled,
+  isSyncLockFresh,
+  planCliAutoSync,
+  releaseSyncLock,
+  spawnBackgroundSync,
+} from './background';
 
 const readStdin = async (): Promise<string> => {
   const chunks: Buffer[] = [];
@@ -417,8 +425,36 @@ export async function linkKeyCommand(query: string | undefined, keyPath: string 
   }
 }
 
-/** preAction hook: refresh linked connections, warn (TTY only) when it fails. */
-export const autoSyncForCli = async (json: boolean): Promise<void> => {
+export interface AutoSyncForCliOptions {
+  /**
+   * CLI entry to run as the detached `__sync` child. Required for background
+   * sync; without it the CLI keeps the old blocking refresh.
+   */
+  entryPath?: string;
+}
+
+/**
+ * preAction hook: refresh linked connections.
+ *
+ * Once the store has synced at least once, a due refresh runs in a detached
+ * child so commands read the cached store immediately. A first run (no
+ * `lastSyncAt` yet) still waits up to 3 s, so it is not unexpectedly empty.
+ * `SSHYA_LINK_BACKGROUND=0` restores the blocking behavior.
+ */
+export const autoSyncForCli = async (json: boolean, options: AutoSyncForCliOptions = {}): Promise<void> => {
+  const gate = autoSyncDue();
+  const plan = planCliAutoSync({
+    due: gate.due,
+    hasSynced: Boolean(gate.state.lastSyncAt),
+    backgroundEnabled: backgroundSyncEnabled(),
+    lockFresh: gate.due && isSyncLockFresh(),
+  });
+  if (plan.action === 'skip') {
+    return;
+  }
+  if (plan.action === 'background' && options.entryPath && spawnBackgroundSync(options.entryPath)) {
+    return;
+  }
   await autoSync({
     onError: err => {
       if (!json && process.stderr.isTTY) {
@@ -427,4 +463,22 @@ export const autoSyncForCli = async (json: boolean): Promise<void> => {
       }
     },
   });
+};
+
+/**
+ * Hidden `__sync` command run by the detached CLI child: one gated refresh,
+ * serialized by `link-sync.lock`. `autoSync()` never throws, and the lock is
+ * always released so a failed run cannot block the next one.
+ */
+export const backgroundSyncCommand = async (): Promise<void> => {
+  if (!acquireSyncLock()) {
+    return;
+  }
+  try {
+    await autoSync();
+  } catch {
+    // autoSync already swallows errors; never print from the background child.
+  } finally {
+    releaseSyncLock({ pid: process.pid });
+  }
 };

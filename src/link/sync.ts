@@ -8,6 +8,7 @@ import {
   writeLinkState,
   type KeyMapEntry,
   type LinkConfig,
+  type LinkState,
 } from './config';
 import { ensureDeviceKey, readDeviceKey, type DeviceKey } from './deviceKey';
 import {
@@ -342,15 +343,19 @@ export interface SyncOptions {
   config?: LinkConfig;
   /**
    * `all` (explicit sync) tries every pending server; `auto` skips servers
-   * that failed within the last hour and caps the time spent; `off` skips it.
+   * that failed within the last day and caps the time spent; `off` skips it.
    */
   authorize?: 'all' | 'auto' | 'off';
   /** Test hook: use this key instead of the one next to the store. */
   deviceKey?: DeviceKey;
 }
 
-/** After a failed authorization, auto-sync leaves that server alone this long. */
-const AUTHORIZE_BACKOFF_MS = 60 * 60_000;
+/**
+ * After a failed authorization, auto-sync leaves that server alone this long.
+ * A permanent failure (for example a 502 writing authorized_keys) must not
+ * stall a CLI invocation every hour; an explicit `sshya sync` still retries.
+ */
+const AUTHORIZE_BACKOFF_MS = 24 * 60 * 60_000;
 const AUTHORIZE_TIMEOUT_MS = 45_000;
 const AUTO_AUTHORIZE_BUDGET_MS = 10_000;
 const AUTHORIZE_CONCURRENCY = 4;
@@ -491,9 +496,53 @@ export const syncLink = async (options: SyncOptions = {}): Promise<SyncReport> =
 const FAILURE_BACKOFF_MS = 60_000;
 const AUTO_SYNC_TIMEOUT_MS = 3_000;
 
-const autoSyncDisabled = (): boolean => {
-  const value = process.env.SSHYA_LINK_AUTO?.trim().toLowerCase();
-  return value === '0' || value === 'false' || value === 'no';
+const disabledValue = (value: string | undefined): boolean => {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off';
+};
+
+/** `SSHYA_LINK_AUTO=0` turns off every automatic refresh (manual sync still works). */
+export const autoSyncDisabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  disabledValue(env.SSHYA_LINK_AUTO);
+
+export type AutoSyncGateReason = 'due' | 'disabled' | 'unconfigured' | 'fresh' | 'backoff';
+
+export interface AutoSyncGate {
+  due: boolean;
+  reason: AutoSyncGateReason;
+  config?: LinkConfig;
+  state: LinkState;
+}
+
+export interface AutoSyncGateOptions {
+  config?: LinkConfig;
+  state?: LinkState;
+  now?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Pure decision behind `autoSync`, also used by callers that only need to know
+ * whether a refresh is due (the CLI background spawner). A link without a TTL
+ * is treated as disabled, matching `autoSync`.
+ */
+export const autoSyncDue = (options: AutoSyncGateOptions = {}): AutoSyncGate => {
+  const state = options.state ?? readLinkState();
+  if (autoSyncDisabled(options.env ?? process.env)) {
+    return { due: false, reason: 'disabled', state };
+  }
+  const config = options.config ?? loadLinkConfig();
+  if (!config || !config.ttlSeconds) {
+    return { due: false, reason: 'unconfigured', state };
+  }
+  const now = options.now ?? Date.now();
+  if (state.lastSyncAt && now - state.lastSyncAt < config.ttlSeconds * 1000) {
+    return { due: false, reason: 'fresh', config, state };
+  }
+  if (state.lastError && state.lastAttemptAt && now - state.lastAttemptAt < FAILURE_BACKOFF_MS) {
+    return { due: false, reason: 'backoff', config, state };
+  }
+  return { due: true, reason: 'due', config, state };
 };
 
 /**
@@ -501,24 +550,15 @@ const autoSyncDisabled = (): boolean => {
  * when lazybackup is unreachable the cached store keeps working.
  * Returns the report when a sync actually ran.
  */
-export const autoSync = async (options: { onError?: (err: unknown) => void; fetchImpl?: FetchLike } = {}): Promise<SyncReport | undefined> => {
-  if (autoSyncDisabled()) {
-    return undefined;
-  }
-  const config = loadLinkConfig();
-  if (!config || !config.ttlSeconds) {
-    return undefined;
-  }
-  const state = readLinkState();
-  const now = Date.now();
-  if (state.lastSyncAt && now - state.lastSyncAt < config.ttlSeconds * 1000) {
-    return undefined;
-  }
-  if (state.lastError && state.lastAttemptAt && now - state.lastAttemptAt < FAILURE_BACKOFF_MS) {
+export const autoSync = async (
+  options: { onError?: (err: unknown) => void; fetchImpl?: FetchLike } = {},
+): Promise<SyncReport | undefined> => {
+  const gate = autoSyncDue();
+  if (!gate.due || !gate.config) {
     return undefined;
   }
   try {
-    return await syncLink({ config, timeoutMs: AUTO_SYNC_TIMEOUT_MS, fetchImpl: options.fetchImpl, authorize: 'auto' });
+    return await syncLink({ config: gate.config, timeoutMs: AUTO_SYNC_TIMEOUT_MS, fetchImpl: options.fetchImpl, authorize: 'auto' });
   } catch (err) {
     options.onError?.(err);
     return undefined;

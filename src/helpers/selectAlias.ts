@@ -64,6 +64,40 @@ export interface ResolveAliasOptions {
     interactive?: boolean;
 }
 
+const ALIAS_MISS_SYNC_TIMEOUT_MS = 3_000;
+const ALIAS_MISS_FAILURE_BACKOFF_MS = 60_000;
+
+/**
+ * One bounded, non-authorizing refresh when a command's alias is missing but a
+ * lazybackup link is configured. Servers can be added in the web UI between
+ * TTL windows; this picks the new alias up without making the caller retry by
+ * hand. Never throws, so a failure falls through to the original not-found.
+ */
+export const syncLinkForAliasMiss = async (): Promise<boolean> => {
+    try {
+        const [{ loadLinkConfig, readLinkState }, { autoSyncDisabled, syncLink }] = await Promise.all([
+            import('../link/config'),
+            import('../link/sync'),
+        ]);
+        if (autoSyncDisabled()) {
+            return false;
+        }
+        // lazybackup failed moments ago: don't make every typo wait on it.
+        const state = readLinkState();
+        if (state.lastError && state.lastAttemptAt && Date.now() - state.lastAttemptAt < ALIAS_MISS_FAILURE_BACKOFF_MS) {
+            return false;
+        }
+        const config = loadLinkConfig();
+        if (!config) {
+            return false;
+        }
+        await syncLink({ config, timeoutMs: ALIAS_MISS_SYNC_TIMEOUT_MS, authorize: 'off' });
+        return true;
+    } catch {
+        return false;
+    }
+};
+
 const hasInteractiveTerminal = (): boolean =>
     Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
@@ -87,13 +121,19 @@ export const resolveAliasForCommand = async (
     const json = jsonEnabled(options.json);
     const interactive = options.interactive ?? hasInteractiveTerminal();
 
-    if (json || !interactive) {
-        return { ok: false, suggestions: await findAliasSuggestions(term) };
-    }
-
-    const matchedAlias = await findAliasBySearchTerm(term);
+    // Fuzzy matching is local and instant, so try it before any network work:
+    // `s sap` must not wait on lazybackup when "sapie-donweb" is already here.
+    const matchedAlias = json || !interactive ? undefined : await findAliasBySearchTerm(term);
     const connection = matchedAlias ? getConnectionByAlias(matchedAlias) : undefined;
     if (!connection) {
+        // Real miss: refresh once from lazybackup (when linked) and retry the
+        // exact lookup before giving up. syncLinkForAliasMiss never throws.
+        if (await syncLinkForAliasMiss()) {
+            const refreshed = getConnectionByAlias(term);
+            if (refreshed) {
+                return { ok: true, alias: refreshed.alias, connection: refreshed, fuzzy: false };
+            }
+        }
         return { ok: false, suggestions: await findAliasSuggestions(term) };
     }
 
