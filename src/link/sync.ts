@@ -1,5 +1,13 @@
 import fs from 'fs';
-import { expandHomePath, getConnections, replaceConnections, type Connection, type ConnectionLink } from '../database';
+import {
+  expandHomePath,
+  getConnections,
+  readConnectionsUncached,
+  replaceConnections,
+  withStoreLock,
+  type Connection,
+  type ConnectionLink,
+} from '../database';
 import {
   DEFAULT_KEY_MAP,
   loadLinkConfig,
@@ -8,9 +16,10 @@ import {
   writeLinkState,
   type KeyMapEntry,
   type LinkConfig,
-  type LinkState,
 } from './config';
+import { acquireSyncLockWait, releaseSyncLock } from './background';
 import { ensureDeviceKey, readDeviceKey, type DeviceKey } from './deviceKey';
+import { autoSyncDue } from './gate';
 import {
   fetchLazybackupSnapshot,
   LinkFetchError,
@@ -19,6 +28,15 @@ import {
   type LazybackupServer,
   type LazybackupSnapshot,
 } from './lazybackup';
+
+// Kept exported from here for existing callers/tests; the gate itself is light.
+export {
+  autoSyncDisabled,
+  autoSyncDue,
+  type AutoSyncGate,
+  type AutoSyncGateOptions,
+  type AutoSyncGateReason,
+} from './gate';
 
 export interface SyncWarning {
   alias: string;
@@ -53,6 +71,13 @@ export interface SyncReport {
   warnings: SyncWarning[];
   /** Aliases where lazybackup just installed this machine's sshya key. */
   authorized: string[];
+  /**
+   * True when at least one server authorization really failed (or the device
+   * key could not be created). `ok` stays true: the server list synced, only
+   * the key step needs attention. Servers skipped for lack of time are not
+   * failures: they are retried on the next sync.
+   */
+  authorizationFailed: boolean;
 }
 
 /** lazybackup server names are free text; aliases should be shell-friendly. */
@@ -189,6 +214,7 @@ export const planSync = (
     conflicts: [],
     warnings: [],
     authorized: [],
+    authorizationFailed: false,
   };
   const pending: PendingAuthorization[] = [];
   const deviceKey = options.deviceKey;
@@ -211,29 +237,75 @@ export const planSync = (
     return { keyPath: undefined, warning: want.warning, fingerprint };
   };
 
-  // Stable alias per server: sort by id so duplicate names get the same suffix every time.
-  const usedRemoteAliases = new Set<string>();
-  const desired: Desired[] = [...snapshot.servers]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map(server => {
+  // Stable alias per server, without ever moving an already-linked server to
+  // a different host: reserve the current alias of every linked connection
+  // whose server still exists, even when the alias carries a duplicate-name
+  // suffix such as `web-2`. New servers (including a duplicate name with a
+  // smaller id) then get a suffix instead of stealing it. An alias is only
+  // released when its owner was really renamed (the remote name now produces
+  // another slug) or disappeared.
+  const remoteById = new Map(snapshot.servers.map(server => [server.id, server]));
+  const reservedByServer = new Map<string, string>();
+  const aliasOwners = new Map<string, string>();
+  for (const connection of local) {
+    if (!connection.link) {
+      continue;
+    }
+    const remote = remoteById.get(connection.link.id);
+    if (!remote) {
+      continue;
+    }
+    const nextSlug = aliasFromName(remote.name);
+    const unchangedName = connection.link.name
+      ? aliasFromName(connection.link.name) === nextSlug
+      // Legacy link without a recorded name: `web` and `web-2` still belong to
+      // the same display name; `web-prod` does not.
+      : connection.alias === nextSlug
+        || (
+          connection.alias.startsWith(`${nextSlug}-`)
+          && /^[0-9]+$/.test(connection.alias.slice(nextSlug.length + 1))
+        );
+    if (!unchangedName || aliasOwners.has(connection.alias)) {
+      continue;
+    }
+    reservedByServer.set(remote.id, connection.alias);
+    aliasOwners.set(connection.alias, remote.id);
+  }
+
+  const linkedServerIds = new Set(
+    local
+      .filter(connection => connection.link && remoteById.has(connection.link.id))
+      .map(connection => connection.link!.id),
+  );
+  const sortedServers = [...snapshot.servers].sort((a, b) => a.id.localeCompare(b.id));
+  const desiredFor = (server: LazybackupServer): Desired => {
+    let alias = reservedByServer.get(server.id);
+    if (!alias) {
       const base = aliasFromName(server.name);
-      let alias = base;
-      for (let n = 2; usedRemoteAliases.has(alias); n++) {
+      alias = base;
+      for (let n = 2; aliasOwners.has(alias); n++) {
         alias = `${base}-${n}`;
       }
-      usedRemoteAliases.add(alias);
-      const { keyPath, warning } = describeKey(server, alias, snapshot, keyMap, options.exists, options.vaultKeys);
-      return {
-        server,
-        alias,
-        user: server.username.trim(),
-        host: server.host.trim(),
-        port: portString(server.port),
-        keyPath,
-        warning,
-        needsDeviceKey: !keyPath && server.authType === 'key',
-      };
-    });
+      aliasOwners.set(alias, server.id);
+    }
+    const { keyPath, warning } = describeKey(server, alias, snapshot, keyMap, options.exists, options.vaultKeys);
+    return {
+      server,
+      alias,
+      user: server.username.trim(),
+      host: server.host.trim(),
+      port: portString(server.port),
+      keyPath,
+      warning,
+      needsDeviceKey: !keyPath && server.authType === 'key',
+    };
+  };
+  // Linked servers claim their aliases before new ones, so a renamed linked
+  // server does not lose its new slug to a brand-new server with a smaller id.
+  const desired: Desired[] = [
+    ...sortedServers.filter(server => linkedServerIds.has(server.id)).map(desiredFor),
+    ...sortedServers.filter(server => !linkedServerIds.has(server.id)).map(desiredFor),
+  ];
 
   const remoteIds = new Set(snapshot.servers.map(server => server.id));
   const next: Connection[] = [];
@@ -338,6 +410,10 @@ export const planSync = (
 };
 
 export interface SyncOptions {
+  /**
+   * Global budget for the HTTP fetch (all requests together), not per
+   * request. The key-authorization phase has its own budget afterwards.
+   */
   timeoutMs?: number;
   fetchImpl?: FetchLike;
   config?: LinkConfig;
@@ -346,8 +422,22 @@ export interface SyncOptions {
    * that failed within the last day and caps the time spent; `off` skips it.
    */
   authorize?: 'all' | 'auto' | 'off';
+  /**
+   * On-demand refresh for a missing alias: record `lastAliasMissAt` instead of
+   * `lastSyncAt`, so a later auto-sync still authorizes keys.
+   */
+  aliasMiss?: boolean;
+  /** Test hook: cap the automatic authorization budget. */
+  authorizeBudgetMs?: number;
   /** Test hook: use this key instead of the one next to the store. */
   deviceKey?: DeviceKey;
+  /**
+   * Take `link-sync.lock` for the whole run (default). Callers that already
+   * hold it (the background child, `link set|unset|key|revoke`) pass false.
+   */
+  lock?: boolean;
+  /** How long to wait for a running sync before giving up (default 15 s). */
+  lockTimeoutMs?: number;
 }
 
 /**
@@ -359,32 +449,69 @@ const AUTHORIZE_BACKOFF_MS = 24 * 60 * 60_000;
 const AUTHORIZE_TIMEOUT_MS = 45_000;
 const AUTO_AUTHORIZE_BUDGET_MS = 10_000;
 const AUTHORIZE_CONCURRENCY = 4;
+/**
+ * Starting a request with less time than this left is pointless: the abort
+ * would be mapped to `link_unreachable` and look like a server failure. Treat
+ * that server as skipped (retried next sync) instead.
+ */
+const MIN_AUTHORIZE_REQUEST_MS = 1_500;
+/** Permanent authorization failures worth a 24 h backoff. */
+const PERMANENT_AUTHORIZE_ERRORS = new Set(['link_forbidden', 'link_unsupported', 'link_authorize_failed']);
+const FATAL_AUTHORIZE_ERRORS = new Set([
+  ...PERMANENT_AUTHORIZE_ERRORS,
+  'link_unauthorized',
+  'link_access_blocked',
+]);
+
+const isPermanentAuthorizeError = (error: Error): boolean =>
+  error instanceof LinkFetchError && PERMANENT_AUTHORIZE_ERRORS.has(error.errorKind);
 
 interface AuthorizeOutcome {
   ok: Set<string>;
   failed: Map<string, Error>;
+  /**
+   * Never sent, or cut short by the budget or a transient network error. These
+   * are not failures: no 24 h backoff, retried on the next sync. A fatal
+   * permanent error still marks the remaining servers as failed with that same
+   * error (retrying any of them would fail identically).
+   */
+  skipped: Set<string>;
 }
 
 /**
  * Ask lazybackup to install the device key on each pending server. A missing
  * permission or an old lazybackup fails every server the same way, so the
- * first such error stops further requests.
+ * first such error stops further requests. Items the budget never reached are
+ * reported as skipped, not failed.
  */
 const authorizeServers = async (
   config: LinkConfig,
   pending: PendingAuthorization[],
   deviceKey: DeviceKey,
-  options: { budgetMs?: number; fetchImpl?: FetchLike },
+  options: { budgetMs?: number; fetchImpl?: FetchLike; isCurrent?: () => boolean },
 ): Promise<AuthorizeOutcome> => {
-  const outcome: AuthorizeOutcome = { ok: new Set(), failed: new Map() };
+  const outcome: AuthorizeOutcome = { ok: new Set(), failed: new Map(), skipped: new Set() };
   const deadline = options.budgetMs ? Date.now() + options.budgetMs : undefined;
   let fatal: Error | undefined;
   const queue = [...pending];
   const worker = async () => {
     for (let item = queue.shift(); item; item = queue.shift()) {
+      // `link revoke`/`unset` may change the config while the network call is
+      // in flight; stop before the next request and record nothing.
+      if (options.isCurrent && !options.isCurrent()) {
+        return;
+      }
       const remaining = deadline ? deadline - Date.now() : AUTHORIZE_TIMEOUT_MS;
-      if (fatal || remaining <= 0) {
-        outcome.failed.set(item.serverId, fatal ?? new Error('Skipped: auto-sync ran out of time; `sshya sync` retries it.'));
+      if (fatal) {
+        if (isPermanentAuthorizeError(fatal)) {
+          outcome.failed.set(item.serverId, fatal);
+        } else {
+          outcome.skipped.add(item.serverId);
+        }
+        continue;
+      }
+      if (remaining < MIN_AUTHORIZE_REQUEST_MS) {
+        outcome.skipped.add(item.serverId);
         continue;
       }
       try {
@@ -395,10 +522,16 @@ const authorizeServers = async (
         outcome.ok.add(item.serverId);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
-        if (err instanceof LinkFetchError && ['link_forbidden', 'link_unsupported', 'link_unauthorized', 'link_access_blocked'].includes(err.errorKind)) {
+        if (err instanceof LinkFetchError && FATAL_AUTHORIZE_ERRORS.has(err.errorKind)) {
           fatal = error;
         }
-        outcome.failed.set(item.serverId, error);
+        // Only permanent failures get a 24 h backoff. A timeout (the budget
+        // abort maps to `link_unreachable`) is retried on the next sync.
+        if (isPermanentAuthorizeError(error)) {
+          outcome.failed.set(item.serverId, error);
+        } else {
+          outcome.skipped.add(item.serverId);
+        }
       }
     }
   };
@@ -416,134 +549,242 @@ const authorizeWarning = (alias: string, err: Error): SyncWarning => {
   };
 };
 
-/** Fetch from lazybackup and rewrite the local store. Throws LinkFetchError. */
+/** Local failure (for example ssh-keygen): warn, but do not back servers off. */
+const localAuthorizeWarning = (alias: string, err: Error): SyncWarning => ({
+  alias,
+  kind: 'authorize_failed',
+  message: `Could not create this machine's sshya key: ${err.message}`,
+});
+
+const SYNC_LOCK_WAIT_MS = 15_000;
+const AUTO_SYNC_LOCK_WAIT_MS = 2_000;
+
+/** Same target and credential: a concurrent `link set` must win. */
+const sameLinkTarget = (current: LinkConfig | undefined, expected: LinkConfig): current is LinkConfig =>
+  Boolean(
+    current
+    && current.url === expected.url
+    && (current.token ?? '') === (expected.token ?? ''),
+  );
+
+/**
+ * Fetch from lazybackup and rewrite the local store. Throws LinkFetchError.
+ *
+ * Network work (fetch + key authorization) happens outside the store lock.
+ * The write phase then takes the lock, re-reads the store, and re-runs the pure
+ * `planSync()` against that fresh state, so local edits made while the network
+ * was busy are never reverted by a stale snapshot. The link config is checked
+ * again right before writing: if `link unset`/`set` changed it, nothing is
+ * written.
+ */
 export const syncLink = async (options: SyncOptions = {}): Promise<SyncReport> => {
   const config = options.config ?? loadLinkConfig();
   if (!config) {
     throw new LinkFetchError('No lazybackup link configured.', 'link_unreachable', 'Run `sshya link set <url> --token <token>` first.');
   }
-  const attemptAt = Date.now();
-  try {
-    const snapshot = await fetchLazybackupSnapshot(config, { timeoutMs: options.timeoutMs, fetchImpl: options.fetchImpl });
-    const local = getConnections();
-    const planOptions = { url: config.url, keyMap: config.keyMap, vaultKeys: config.vaultKeys };
-    let deviceKey = options.deviceKey ?? readDeviceKey();
-    let { next, report, pending } = planSync(local, snapshot, { ...planOptions, deviceKey });
 
-    const pendingIds = new Set(pending.map(item => item.serverId));
-    const failures = Object.fromEntries(
-      Object.entries(readLinkState().authorizeFailures ?? {}).filter(([id]) => pendingIds.has(id)),
-    );
-    const mode = options.authorize ?? 'all';
-    if (mode !== 'off' && config.authorizeKeys !== false && pending.length > 0) {
-      const now = Date.now();
-      const due = mode === 'auto'
-        ? pending.filter(item => !failures[item.serverId] || now - failures[item.serverId]!.at >= AUTHORIZE_BACKOFF_MS)
-        : pending;
-      if (due.length > 0) {
-        let outcome: AuthorizeOutcome;
-        try {
-          deviceKey = deviceKey ?? ensureDeviceKey();
-          outcome = await authorizeServers(config, due, deviceKey, {
-            budgetMs: mode === 'auto' ? AUTO_AUTHORIZE_BUDGET_MS : undefined,
-            fetchImpl: options.fetchImpl,
-          });
-        } catch (err) {
-          const error = err instanceof Error ? err : new Error(String(err));
-          outcome = { ok: new Set(), failed: new Map(due.map(item => [item.serverId, error])) };
-        }
-        if (outcome.ok.size > 0) {
-          ({ next, report } = planSync(local, snapshot, { ...planOptions, deviceKey, authorizedIds: outcome.ok }));
-        }
-        const at = Date.now();
-        for (const item of due) {
-          const error = outcome.failed.get(item.serverId);
-          if (outcome.ok.has(item.serverId)) {
-            report.authorized.push(item.alias);
-            delete failures[item.serverId];
-          } else if (error) {
-            failures[item.serverId] = { at, error: error.message };
-            report.warnings = report.warnings.map(warning =>
-              warning.alias === item.alias ? authorizeWarning(item.alias, error) : warning,
-            );
+  const lock = options.lock === false
+    ? undefined
+    : await acquireSyncLockWait({ timeoutMs: options.lockTimeoutMs ?? SYNC_LOCK_WAIT_MS });
+  if (options.lock !== false && !lock) {
+    throw new Error('Another lazybackup sync is still running; try again in a moment.');
+  }
+
+  try {
+    const attemptAt = Date.now();
+    // One deadline for the whole fetch: /api/servers, /api/ssh-keys, and any
+    // retry share `options.timeoutMs` instead of each getting the full budget.
+    const deadline = options.timeoutMs ? attemptAt + options.timeoutMs : undefined;
+    try {
+      const snapshot = await fetchLazybackupSnapshot(config, {
+        timeoutMs: options.timeoutMs,
+        deadline,
+        fetchImpl: options.fetchImpl,
+      });
+      const planOptions = { url: config.url, keyMap: config.keyMap, vaultKeys: config.vaultKeys };
+      let deviceKey = options.deviceKey ?? readDeviceKey();
+      const initial = planSync(getConnections(), snapshot, { ...planOptions, deviceKey });
+
+      const pendingIds = new Set(initial.pending.map(item => item.serverId));
+      const failures = Object.fromEntries(
+        Object.entries(readLinkState().authorizeFailures ?? {}).filter(([id]) => pendingIds.has(id)),
+      );
+      const mode = options.authorize ?? 'all';
+      const authorizedIds = new Set<string>();
+      const authorizeErrors = new Map<string, Error>();
+      const skippedIds = new Set<string>();
+      let localAuthorizeError: Error | undefined;
+      let due: PendingAuthorization[] = [];
+
+      // Re-check before the first request and before each one: revoke/unset
+      // may land while a slow authorization is in flight.
+      const authorizationAllowed = (): boolean => {
+        const current = loadLinkConfig();
+        return sameLinkTarget(current, config) && current.authorizeKeys !== false;
+      };
+
+      if (mode !== 'off' && config.authorizeKeys !== false && initial.pending.length > 0 && authorizationAllowed()) {
+        const now = Date.now();
+        due = mode === 'auto'
+          ? initial.pending.filter(item => !failures[item.serverId] || now - failures[item.serverId]!.at >= AUTHORIZE_BACKOFF_MS)
+          : initial.pending;
+        if (due.length > 0) {
+          try {
+            deviceKey = deviceKey ?? ensureDeviceKey();
+          } catch (err) {
+            // A local problem (ssh-keygen, permissions) is not the server's
+            // fault: warn and retry next time instead of a 24 h backoff.
+            localAuthorizeError = err instanceof Error ? err : new Error(String(err));
+          }
+          if (localAuthorizeError) {
+            for (const item of due) {
+              skippedIds.add(item.serverId);
+            }
+          } else {
+            try {
+              const outcome = await authorizeServers(config, due, deviceKey!, {
+                budgetMs: mode === 'auto' ? options.authorizeBudgetMs ?? AUTO_AUTHORIZE_BUDGET_MS : undefined,
+                fetchImpl: options.fetchImpl,
+                isCurrent: authorizationAllowed,
+              });
+              for (const id of outcome.ok) {
+                authorizedIds.add(id);
+              }
+              for (const [id, error] of outcome.failed) {
+                authorizeErrors.set(id, error);
+              }
+              for (const id of outcome.skipped) {
+                skippedIds.add(id);
+              }
+            } catch (err) {
+              // An unexpected engine failure is local too: never back servers
+              // off for it.
+              localAuthorizeError = err instanceof Error ? err : new Error(String(err));
+              for (const item of due) {
+                skippedIds.add(item.serverId);
+              }
+            }
           }
         }
       }
-    }
 
-    const changed = report.added.length + report.updated.length + report.removed.length + report.adopted.length > 0;
-    if (changed) {
-      replaceConnections(next);
+      return withStoreLock(() => {
+        // The store state computed above is stale by now; the link config may
+        // be too. Never resurrect a link that was unset while we were online.
+        const current = loadLinkConfig();
+        if (!sameLinkTarget(current, config)) {
+          throw new LinkFetchError(
+            'The lazybackup link changed or was removed while syncing; local connections were left untouched.',
+            'link_unreachable',
+            'Run `sshya sync` again if the link is still configured.',
+          );
+        }
+
+        const local = readConnectionsUncached();
+        // Stale authorization results must not be recorded after `link revoke`
+        // (or an out-of-band `authorizeKeys: false`): keep the store's existing
+        // device-key state untouched and do not mark anyone authorized.
+        const authorizationStillAllowed = current.authorizeKeys !== false;
+        const writtenAuthorizedIds = authorizationStillAllowed ? authorizedIds : new Set<string>();
+        const { next, report } = planSync(local, snapshot, {
+          ...planOptions,
+          deviceKey,
+          authorizedIds: writtenAuthorizedIds.size > 0 ? writtenAuthorizedIds : undefined,
+        });
+        const aliasByServer = new Map(
+          next.filter(connection => connection.link).map(connection => [connection.link!.id, connection.alias]),
+        );
+
+        // Fold the authorization outcome into the fresh plan's report.
+        for (const item of due) {
+          if (!authorizationStillAllowed) {
+            break;
+          }
+          const alias = aliasByServer.get(item.serverId) ?? item.alias;
+          const error = authorizeErrors.get(item.serverId);
+          const putWarning = (warning: SyncWarning): void => {
+            const index = report.warnings.findIndex(entry => entry.alias === alias);
+            if (index >= 0) {
+              report.warnings[index] = warning;
+            } else {
+              report.warnings.push(warning);
+            }
+          };
+          if (writtenAuthorizedIds.has(item.serverId)) {
+            report.authorized.push(alias);
+            delete failures[item.serverId];
+          } else if (skippedIds.has(item.serverId)) {
+            // Budget/local error: drop any stale failure (retry next time) and
+            // surface a local key-generation problem as a warning.
+            delete failures[item.serverId];
+            if (localAuthorizeError) {
+              putWarning(localAuthorizeWarning(alias, localAuthorizeError));
+            }
+          } else if (error) {
+            failures[item.serverId] = { at: Date.now(), error: error.message };
+            putWarning(authorizeWarning(alias, error));
+          }
+        }
+
+        const changed = report.added.length + report.updated.length + report.removed.length + report.adopted.length > 0;
+        if (changed) {
+          replaceConnections(next);
+        }
+        report.authorizationFailed = report.warnings.some(warning => warning.kind === 'authorize_failed');
+        if (options.aliasMiss) {
+          // An alias-miss refresh intentionally does not satisfy the TTL: the
+          // next auto-sync must still run (and authorize the keys it skipped).
+          // Drop the failure/attempt markers (the fetch just succeeded, and a
+          // "spawn pending" marker would otherwise delay that auto-sync) but
+          // keep the old lastSyncAt so the CLI still knows the store has
+          // synced before.
+          const {
+            lastError: _lastError,
+            lastAttemptAt: _lastAttemptAt,
+            ...previous
+          } = readLinkState();
+          writeLinkState({
+            ...previous,
+            lastAliasMissAt: Date.now(),
+            ...(Object.keys(failures).length > 0 ? { authorizeFailures: failures } : {}),
+          });
+        } else {
+          writeLinkState({
+            lastSyncAt: Date.now(),
+            lastAttemptAt: attemptAt,
+            ...(Object.keys(failures).length > 0 ? { authorizeFailures: failures } : {}),
+          });
+        }
+        return report;
+      });
+    } catch (err) {
+      // Keep `link-state.json` attached to the link it belongs to: a run that
+      // lost a race with `link unset` must not recreate the file.
+      const current = loadLinkConfig();
+      if (sameLinkTarget(current, config)) {
+        const previous = readLinkState();
+        writeLinkState({
+          ...previous,
+          lastAttemptAt: attemptAt,
+          ...(options.aliasMiss ? { lastAliasMissAt: attemptAt } : {}),
+          lastError: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
     }
-    writeLinkState({
-      lastSyncAt: Date.now(),
-      lastAttemptAt: attemptAt,
-      ...(Object.keys(failures).length > 0 ? { authorizeFailures: failures } : {}),
-    });
-    return report;
-  } catch (err) {
-    const previous = readLinkState();
-    writeLinkState({
-      ...previous,
-      lastAttemptAt: attemptAt,
-      lastError: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
+  } finally {
+    if (lock) {
+      releaseSyncLock({ pid: lock.pid, nonce: lock.nonce });
+    }
   }
 };
-
-/** After a failed attempt, wait this long before auto-sync tries again. */
-const FAILURE_BACKOFF_MS = 60_000;
-const AUTO_SYNC_TIMEOUT_MS = 3_000;
-
-const disabledValue = (value: string | undefined): boolean => {
-  const normalized = value?.trim().toLowerCase();
-  return normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off';
-};
-
-/** `SSHYA_LINK_AUTO=0` turns off every automatic refresh (manual sync still works). */
-export const autoSyncDisabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
-  disabledValue(env.SSHYA_LINK_AUTO);
-
-export type AutoSyncGateReason = 'due' | 'disabled' | 'unconfigured' | 'fresh' | 'backoff';
-
-export interface AutoSyncGate {
-  due: boolean;
-  reason: AutoSyncGateReason;
-  config?: LinkConfig;
-  state: LinkState;
-}
-
-export interface AutoSyncGateOptions {
-  config?: LinkConfig;
-  state?: LinkState;
-  now?: number;
-  env?: NodeJS.ProcessEnv;
-}
 
 /**
- * Pure decision behind `autoSync`, also used by callers that only need to know
- * whether a refresh is due (the CLI background spawner). A link without a TTL
- * is treated as disabled, matching `autoSync`.
+ * Automatic refresh budget for the HTTP fetch, global for the whole sync. The
+ * authorization phase that follows has its own budget (`AUTO_AUTHORIZE_BUDGET_MS`),
+ * so a first foreground refresh can take up to ~3 s + 10 s plus key generation.
  */
-export const autoSyncDue = (options: AutoSyncGateOptions = {}): AutoSyncGate => {
-  const state = options.state ?? readLinkState();
-  if (autoSyncDisabled(options.env ?? process.env)) {
-    return { due: false, reason: 'disabled', state };
-  }
-  const config = options.config ?? loadLinkConfig();
-  if (!config || !config.ttlSeconds) {
-    return { due: false, reason: 'unconfigured', state };
-  }
-  const now = options.now ?? Date.now();
-  if (state.lastSyncAt && now - state.lastSyncAt < config.ttlSeconds * 1000) {
-    return { due: false, reason: 'fresh', config, state };
-  }
-  if (state.lastError && state.lastAttemptAt && now - state.lastAttemptAt < FAILURE_BACKOFF_MS) {
-    return { due: false, reason: 'backoff', config, state };
-  }
-  return { due: true, reason: 'due', config, state };
-};
+const AUTO_SYNC_TIMEOUT_MS = 3_000;
 
 /**
  * Best-effort refresh before commands that read connections. Never throws:
@@ -551,14 +792,29 @@ export const autoSyncDue = (options: AutoSyncGateOptions = {}): AutoSyncGate => 
  * Returns the report when a sync actually ran.
  */
 export const autoSync = async (
-  options: { onError?: (err: unknown) => void; fetchImpl?: FetchLike } = {},
+  options: {
+    onError?: (err: unknown) => void;
+    fetchImpl?: FetchLike;
+    /** Only the detached `__sync` child sets this; see `autoSyncDue`. */
+    ignoreRecentAttempt?: boolean;
+    /** The caller already holds `link-sync.lock` (the background child). */
+    locked?: boolean;
+    lockTimeoutMs?: number;
+  } = {},
 ): Promise<SyncReport | undefined> => {
-  const gate = autoSyncDue();
+  const gate = autoSyncDue({ ignoreRecentAttempt: options.ignoreRecentAttempt });
   if (!gate.due || !gate.config) {
     return undefined;
   }
   try {
-    return await syncLink({ config: gate.config, timeoutMs: AUTO_SYNC_TIMEOUT_MS, fetchImpl: options.fetchImpl, authorize: 'auto' });
+    return await syncLink({
+      config: gate.config,
+      timeoutMs: AUTO_SYNC_TIMEOUT_MS,
+      fetchImpl: options.fetchImpl,
+      authorize: 'auto',
+      lock: options.locked !== true,
+      lockTimeoutMs: options.lockTimeoutMs ?? AUTO_SYNC_LOCK_WAIT_MS,
+    });
   } catch (err) {
     options.onError?.(err);
     return undefined;

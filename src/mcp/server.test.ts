@@ -4,7 +4,14 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { getConnectionByAlias, getConnections, initDB, upsertConnection } from '../database';
+import {
+  getConnectionByAlias,
+  getConnections,
+  getStoreLockPath,
+  initDB,
+  replaceConnections,
+  upsertConnection,
+} from '../database';
 import { createMcpPolicy, parseAliasList, resolveMcpPolicy } from './policy';
 import { createMcpServer, type McpServerOptions } from './server';
 
@@ -26,6 +33,8 @@ let previousAllow: string | undefined;
 let previousReadOnly: string | undefined;
 let previousSshBin: string | undefined;
 let previousScpBin: string | undefined;
+let previousHostKeyChecking: string | undefined;
+let previousLockStore: string | undefined;
 
 const seed = (specs: Array<{ alias: string; readonly?: boolean }>): void => {
   for (const spec of specs) {
@@ -117,10 +126,14 @@ beforeEach(() => {
   previousReadOnly = process.env.SSHYA_MCP_READ_ONLY;
   previousSshBin = process.env.SSHYA_SSH_BIN;
   previousScpBin = process.env.SSHYA_SCP_BIN;
+  previousHostKeyChecking = process.env.SSHYA_HOST_KEY_CHECKING;
+  previousLockStore = process.env.SSHYA_MCP_LOCK_STORE;
 
   process.env.SSHYA_DB = path.join(tempDir, `sshm-${storeCounter}-${Date.now()}.json`);
   delete process.env.SSHYA_MCP_ALLOW;
   delete process.env.SSHYA_MCP_READ_ONLY;
+  delete process.env.SSHYA_MCP_LOCK_STORE;
+  delete process.env.SSHYA_HOST_KEY_CHECKING;
   delete process.env.SSHYA_SSH_BIN;
   delete process.env.SSHYA_SCP_BIN;
   initDB();
@@ -140,6 +153,8 @@ afterEach(() => {
   restore('SSHYA_MCP_READ_ONLY', previousReadOnly);
   restore('SSHYA_SSH_BIN', previousSshBin);
   restore('SSHYA_SCP_BIN', previousScpBin);
+  restore('SSHYA_HOST_KEY_CHECKING', previousHostKeyChecking);
+  restore('SSHYA_MCP_LOCK_STORE', previousLockStore);
 });
 
 describe('MCP policy helpers', () => {
@@ -185,13 +200,24 @@ describe('MCP policy helpers', () => {
     expect(policy.isAliasAllowed('web')).toBe(false);
   });
 
-  test('an empty SSHYA_MCP_ALLOW is treated as unset', () => {
+  test('an empty SSHYA_MCP_ALLOW present in the environment denies every alias', () => {
     process.env.SSHYA_MCP_ALLOW = '  ';
 
     const policy = resolveMcpPolicy({});
 
-    expect(policy.hasAliasAllowlist).toBe(false);
-    expect(policy.isAliasAllowed('web')).toBe(true);
+    expect(policy.hasAliasAllowlist).toBe(true);
+    expect(policy.aliasPatterns).toEqual([]);
+    expect(policy.isAliasAllowed('web')).toBe(false);
+    expect(policy.allowedAliasesLabel()).toBe('none (empty allowlist)');
+  });
+
+  test('lockStore comes from options or SSHYA_MCP_LOCK_STORE', () => {
+    expect(createMcpPolicy({ lockStore: true }).lockStore).toBe(true);
+
+    process.env.SSHYA_MCP_LOCK_STORE = '1';
+    const policy = resolveMcpPolicy({});
+    expect(policy.lockStore).toBe(true);
+    expect(policy.inlineSummary()).toContain('Store mutations: locked.');
   });
 });
 
@@ -338,6 +364,23 @@ describe('MCP alias allowlist', () => {
       expect(denied.data.errorKind).toBe('alias_not_allowed');
     });
   });
+
+  test('an explicitly empty allowlist option denies every alias', async () => {
+    seed([{ alias: 'web' }]);
+
+    await withServer({ aliases: '' }, async (client) => {
+      const tools = await toolNames(client);
+      expect(tools).toContain('run_command');
+
+      const list = await callJson<Array<{ alias: string }>>(client, 'list_connections');
+      expect(list.data).toEqual([]);
+
+      const denied = await callJson<ToolError>(client, 'run_command', { alias: 'web', command: 'uptime' });
+      expect(denied.isError).toBe(true);
+      expect(denied.data.errorKind).toBe('alias_not_allowed');
+      expect(client.getInstructions()).toContain('none (empty allowlist)');
+    });
+  });
 });
 
 describe('MCP read-only mode', () => {
@@ -446,6 +489,37 @@ describe('MCP read-only mode', () => {
       expect(result.isError).toBe(true);
       expect(result.data.errorKind).toBe('invalid-path');
       expect(fs.existsSync(marker)).toBe(false);
+    });
+  });
+});
+
+describe('MCP store lock', () => {
+  test('removes only store mutations and keeps remote writes available', async () => {
+    seed([{ alias: 'web' }]);
+
+    await withServer({ lockStore: true }, async (client) => {
+      const tools = await toolNames(client);
+      for (const hidden of ['add_connection', 'update_connection', 'remove_connection', 'import_connections']) {
+        expect(tools).not.toContain(hidden);
+      }
+      for (const present of ['run_command', 'run_on_many', 'write_remote_file', 'replace_in_remote_file', 'copy_file']) {
+        expect(tools).toContain(present);
+      }
+
+      const guide = await readTextResource(client, 'sshya://guide');
+      expect(guide).toContain('Store mutations: locked.');
+      expect(guide).toContain('Store lock removes add/update/remove/import only');
+      expect(client.getInstructions()).toContain('Store mutations: locked.');
+    });
+  });
+
+  test('reads the store lock from SSHYA_MCP_LOCK_STORE', async () => {
+    process.env.SSHYA_MCP_LOCK_STORE = '1';
+
+    await withServer({}, async (client) => {
+      const tools = await toolNames(client);
+      expect(tools).not.toContain('add_connection');
+      expect(tools).toContain('write_remote_file');
     });
   });
 });
@@ -616,6 +690,8 @@ describe('MCP run_on_many filters', () => {
     "  ok1*) printf '0 ERROR 1\\n' ;;",
     "  ok2*) printf '0\\n' ;;",
     "  bad*) printf 'boom ERROR 7\\n'; exit 1 ;;",
+    "  silent*) exit 1 ;;",
+    "  long*) awk 'BEGIN { s=\"\"; for (i = 0; i < 1000; i++) s = s \"a\"; print s \"MATCH\" s }' ;;",
     "  *) printf 'unknown\\n'; exit 2 ;;",
     'esac',
     '',
@@ -719,11 +795,126 @@ describe('MCP run_on_many filters', () => {
       const invocations = fs.readFileSync(argvLog, 'utf8').trim().split('\n');
       expect(invocations).toHaveLength(2);
       for (const line of invocations) {
-        expect(line).toContain('-t');
+        // Forced TTY: plain -t is refused when stdin is not a terminal.
+        expect(line).toContain('-tt');
         expect(line).not.toContain('ControlMaster=auto');
       }
     } finally {
       delete process.env.SSHYA_TEST_ARGV_LOG;
+    }
+  });
+
+  test('deduplicates aliases and reports the requested count', async () => {
+    process.env.SSHYA_SSH_BIN = manyScript();
+    seed([{ alias: 'ok1' }, { alias: 'ok2' }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        summary: { total: number; succeeded: number; failed: number; requested?: number; duplicates?: number };
+        results: Array<{ alias: string }>;
+      }>(client, 'run_on_many', {
+        aliases: ['ok1', 'ok1', 'ok2', 'ok1'],
+        command: 'check',
+        concurrency: 1,
+      });
+
+      expect(result.data.summary).toEqual({ total: 2, succeeded: 2, failed: 0, requested: 4, duplicates: 2 });
+      expect(result.data.results.map(row => row.alias)).toEqual(['ok1', 'ok2']);
+    });
+  });
+
+  test('a truncated stdout flags matchMayHaveMissed instead of returning nothing', async () => {
+    process.env.SSHYA_SSH_BIN = manyScript();
+    seed([{ alias: 'long1' }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        results: Array<{ alias: string; matchMayHaveMissed?: boolean; stdoutTruncated?: boolean }>;
+      }>(client, 'run_on_many', {
+        aliases: ['long1'],
+        command: 'check',
+        concurrency: 1,
+        maxOutputBytes: 100,
+        match: 'MATCH',
+      });
+
+      expect(result.data.results).toHaveLength(1);
+      expect(result.data.results[0]?.alias).toBe('long1');
+      expect(result.data.results[0]?.matchMayHaveMissed).toBe(true);
+      expect(result.data.results[0]?.stdoutTruncated).toBe(true);
+    });
+  });
+
+  test('only=failures keeps failures without stdout when match is set', async () => {
+    process.env.SSHYA_SSH_BIN = manyScript();
+    seed([{ alias: 'silent1' }, { alias: 'ok2' }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ results: Array<{ alias: string; ok: boolean; stdout?: string }> }>(client, 'run_on_many', {
+        aliases: ['silent1', 'ok2'],
+        command: 'check',
+        concurrency: 1,
+        only: 'failures',
+        match: 'ERROR',
+      });
+
+      expect(result.data.results.map(row => row.alias)).toEqual(['silent1']);
+      expect(result.data.results[0]?.ok).toBe(false);
+      expect(result.data.results[0]?.stdout).toBeUndefined();
+    });
+  });
+
+  test('derives ConnectTimeout from timeoutMs per host', async () => {
+    const argvLog = path.join(tempDir, `${storeCounter}-many-timeout.log`);
+    process.env.SSHYA_TEST_ARGV_LOG = argvLog;
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-timeout-argv.sh', 'printf \'%s\\n\' "$*" >> "$SSHYA_TEST_ARGV_LOG"; printf \'ok\\n\'');
+    seed([{ alias: 'fast' }]);
+
+    try {
+      await withServer({}, async (client) => {
+        await callJson(client, 'run_on_many', {
+          aliases: ['fast'],
+          command: 'check',
+          concurrency: 1,
+          timeoutMs: 500,
+          reuse: false,
+        });
+      });
+
+      expect(fs.readFileSync(argvLog, 'utf8')).toContain('ConnectTimeout=1');
+    } finally {
+      delete process.env.SSHYA_TEST_ARGV_LOG;
+    }
+  });
+
+  test('defaults to eight parallel hosts instead of four', async () => {
+    const counter = path.join(tempDir, `${storeCounter}-many-barrier.log`);
+    fs.writeFileSync(counter, '');
+    process.env.SSHYA_TEST_COUNTER = counter;
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-barrier.sh', [
+      'printf \'x\\n\' >> "$SSHYA_TEST_COUNTER"',
+      'while [ "$(wc -l < "$SSHYA_TEST_COUNTER")" -lt 8 ]; do sleep 0.05; done',
+      'printf \'ready\\n\'',
+      '',
+    ].join('\n'));
+    const aliases = Array.from({ length: 8 }, (_, index) => `h${index}`);
+    seed(aliases.map(alias => ({ alias })));
+
+    try {
+      await withServer({}, async (client) => {
+        const result = await callJson<{ summary: { total: number; succeeded: number; failed: number } }>(client, 'run_on_many', {
+          aliases,
+          command: 'check',
+          timeoutMs: 5000,
+          reuse: false,
+        });
+
+        // A concurrency of 4 would time the first four out before the barrier
+        // can ever reach eight arrivals.
+        expect(result.data.summary).toEqual({ total: 8, succeeded: 8, failed: 0 });
+      });
+    } finally {
+      delete process.env.SSHYA_TEST_COUNTER;
     }
   });
 });
@@ -853,6 +1044,323 @@ describe('MCP actionable errors', () => {
   });
 });
 
+describe('MCP strict arguments', () => {
+  test('unknown tool arguments are rejected instead of silently using defaults', async () => {
+    seed([{ alias: 'web' }]);
+
+    await withServer({}, async (client) => {
+      const cases: Array<[string, Record<string, unknown>]> = [
+        ['run_command', { alias: 'web', command: 'uptime', timeout: 999 }],
+        ['run_command', { alias: 'web', command: 'uptime', maxOutputByte: 1 }],
+        ['list_connections', { bogus: true }],
+      ];
+
+      for (const [name, args] of cases) {
+        const result = await client.callTool({ name, arguments: args });
+        expect({ name, isError: result.isError }).toEqual({ name, isError: true });
+        const text = ((result.content ?? []) as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(text).toContain('Unrecognized key');
+      }
+    });
+  });
+
+  test('nested import objects stay permissive for exported ids and lastUsed', async () => {
+    await withServer({}, async (client) => {
+      const imported = await callJson<{ ok: boolean; imported: string[] }>(client, 'import_connections', {
+        connections: [{
+          id: 7,
+          alias: 'stg',
+          user: 'u',
+          host: 'stg.example.test',
+          lastUsed: 123,
+          link: { source: 'lazybackup', id: 'x' },
+        }],
+      });
+
+      expect(imported.isError).toBe(false);
+      expect(imported.data.imported).toEqual(['stg']);
+      expect(getConnectionByAlias('stg')?.host).toBe('stg.example.test');
+    });
+  });
+
+  test('add_connection on an existing alias returns already_exists', async () => {
+    seed([{ alias: 'web' }]);
+
+    await withServer({}, async (client) => {
+      const duplicate = await callJson<ToolError & { hint?: string }>(client, 'add_connection', {
+        alias: 'web',
+        user: 'other',
+        host: 'other.example.test',
+      });
+      expect(duplicate.isError).toBe(true);
+      expect(duplicate.data.errorKind).toBe('already_exists');
+      expect(duplicate.data.hint).toContain('overwrite');
+      expect(getConnectionByAlias('web')?.host).toBe('web.example.test');
+
+      const replaced = await callJson<{ ok: boolean; created: boolean }>(client, 'add_connection', {
+        alias: 'web',
+        user: 'other',
+        host: 'other.example.test',
+        overwrite: true,
+      });
+      expect(replaced.isError).toBe(false);
+      expect(replaced.data.created).toBe(false);
+      expect(getConnectionByAlias('web')?.host).toBe('other.example.test');
+    });
+  });
+});
+
+describe('MCP SSH policy flags', () => {
+  test('host key tri-state honors strict env, explicit false, and explicit true', async () => {
+    const argvLog = path.join(tempDir, `${storeCounter}-hostkey-argv.log`);
+    process.env.SSHYA_TEST_ARGV_LOG = argvLog;
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-hostkey-argv.sh', 'printf \'%s\\n\' "$*" >> "$SSHYA_TEST_ARGV_LOG"; printf \'ok\\n\'');
+    seed([{ alias: 'web' }]);
+
+    try {
+      process.env.SSHYA_HOST_KEY_CHECKING = 'strict';
+      await withServer({}, async (client) => {
+        // Omitted flag must not override the operator's strict policy.
+        await callJson(client, 'run_command', { alias: 'web', command: 'true', reuse: false });
+        // File tools must follow the same env policy without a new parameter.
+        await callJson(client, 'read_remote_file', { alias: 'web', path: 'app.conf' });
+      });
+
+      process.env.SSHYA_HOST_KEY_CHECKING = 'accept-new';
+      await withServer({}, async (client) => {
+        // false forces strict even when the environment asks for TOFU.
+        await callJson(client, 'run_command', {
+          alias: 'web', command: 'true', reuse: false, acceptNewHostKey: false,
+        });
+        await callJson(client, 'run_command', {
+          alias: 'web', command: 'true', reuse: false, acceptNewHostKey: true,
+        });
+      });
+
+      // Remote commands may contain newlines, so select the argv lines that
+      // carry the policy flag instead of splitting the whole log.
+      const invocations = fs.readFileSync(argvLog, 'utf8')
+        .split('\n')
+        .filter(line => line.includes('StrictHostKeyChecking='));
+      expect(invocations).toHaveLength(4);
+      expect(invocations[0]).toContain('StrictHostKeyChecking=yes');
+      expect(invocations[1]).toContain('StrictHostKeyChecking=yes');
+      expect(invocations[2]).toContain('StrictHostKeyChecking=yes');
+      expect(invocations[3]).toContain('StrictHostKeyChecking=accept-new');
+    } finally {
+      delete process.env.SSHYA_TEST_ARGV_LOG;
+    }
+  });
+
+  test('tty:true forces -tt in the non-interactive path', async () => {
+    const argvLog = path.join(tempDir, `${storeCounter}-tty-argv.log`);
+    process.env.SSHYA_TEST_ARGV_LOG = argvLog;
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-tty-argv.sh', 'printf \'%s\\n\' "$*" >> "$SSHYA_TEST_ARGV_LOG"; printf \'ok\\n\'');
+    seed([{ alias: 'web' }]);
+
+    try {
+      await withServer({}, async (client) => {
+        await callJson(client, 'run_command', { alias: 'web', command: 'tty', tty: true, reuse: false });
+      });
+
+      const invocation = fs.readFileSync(argvLog, 'utf8');
+      expect(invocation).toContain('-tt');
+      expect(invocation).not.toMatch(/(^|\s)-t(\s|$)/);
+    } finally {
+      delete process.env.SSHYA_TEST_ARGV_LOG;
+    }
+  });
+
+  test('a timeout advertises that the remote command may still run', async () => {
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-sleep.sh', 'sleep 5');
+    seed([{ alias: 'web' }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        timedOut?: boolean;
+        remoteMayStillRun?: boolean;
+        hint?: string;
+      }>(client, 'run_command', {
+        alias: 'web',
+        command: 'sleep 5',
+        timeoutMs: 150,
+        reuse: false,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.data.timedOut).toBe(true);
+      expect(result.data.remoteMayStillRun).toBe(true);
+      expect(result.data.hint).toContain('may still be running');
+    });
+  });
+});
+
+describe('MCP resource notifications', () => {
+  test('add_connection emits a resource update notification', async () => {
+    await withServer({}, async (client) => {
+      const events: string[] = [];
+      client.fallbackNotificationHandler = async (notification) => {
+        events.push(notification.method);
+      };
+
+      const created = await callJson<{ ok: boolean }>(client, 'add_connection', {
+        alias: 'notify',
+        user: 'u',
+        host: 'notify.example.test',
+      });
+      expect(created.isError).toBe(false);
+
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(events).toContain('notifications/resources/updated');
+      expect(events).toContain('notifications/resources/list_changed');
+    });
+  });
+});
+
+describe('MCP tool budget', () => {
+  test('tools/list stays inside the token budget', async () => {
+    await withServer({}, async (client) => {
+      const list = await client.listTools();
+      const raw = JSON.stringify(list);
+      // ~2,600 tokens at chars/4 for 17 tools (10,380 chars when set). Tool
+      // descriptions are one short sentence and details live in sshya://guide;
+      // raise this deliberately.
+      expect(raw.length).toBeLessThanOrEqual(10_700);
+      expect(raw).toContain('"additionalProperties":false');
+
+      const runCommand = list.tools.find(tool => tool.name === 'run_command');
+      expect(runCommand).toBeDefined();
+      const properties = (runCommand!.inputSchema as { properties?: Record<string, unknown> }).properties;
+      expect(properties).not.toHaveProperty('tail');
+      expect(properties?.truncate).toBeDefined();
+    });
+  });
+});
+
+describe('MCP store failures', () => {
+  test('a corrupt store becomes a structured store_invalid failResult', async () => {
+    seed([{ alias: 'web' }]);
+    fs.writeFileSync(process.env.SSHYA_DB!, '{}');
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ToolError>(client, 'list_connections');
+      expect(result.isError).toBe(true);
+      expect(result.data.errorKind).toBe('store_invalid');
+      expect(result.data.error).toContain('sshm-');
+    });
+  });
+
+  test('import_connections detects duplicate aliases instead of ok:true', async () => {
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        ok: boolean;
+        imported: string[];
+        invalid: Array<{ errorKind?: string }>;
+      }>(client, 'import_connections', {
+        connections: [
+          { alias: 'dup', user: 'u', host: 'one.example.test' },
+          { alias: 'dup', user: 'u', host: 'two.example.test' },
+        ],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.data.ok).toBe(false);
+      expect(result.data.imported).toEqual(['dup']);
+      expect(result.data.invalid.some(issue => issue.errorKind === 'duplicate')).toBe(true);
+      expect(getConnectionByAlias('dup')?.host).toBe('one.example.test');
+    });
+  });
+
+  test('a linked alias is a warning, not an invalid import', async () => {
+    replaceConnections([{
+      id: 1,
+      alias: 'web',
+      user: 'root',
+      host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 's1' },
+    }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        ok: boolean;
+        imported: string[];
+        skipped: string[];
+        invalid: Array<{ alias?: string; errorKind?: string }>;
+        warnings?: Array<{ alias: string; errorKind: string }>;
+      }>(client, 'import_connections', {
+        connections: [
+          { alias: 'web', user: 'root', host: '10.0.0.1' },
+          { alias: 'local', user: 'u', host: 'local.example.test' },
+        ],
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.data.ok).toBe(true);
+      expect(result.data.imported).toEqual(['local']);
+      expect(result.data.skipped).toContain('web');
+      expect(result.data.invalid).toEqual([]);
+      expect(result.data.warnings).toMatchObject([{ alias: 'web', errorKind: 'linked_connection' }]);
+    });
+
+    expect(getConnectionByAlias('web')?.link?.id).toBe('s1');
+    expect(getConnectionByAlias('local')?.host).toBe('local.example.test');
+  });
+
+  test('a busy store lock does not freeze list_connections or other tool calls', async () => {
+    seed([{ alias: 'web' }]);
+    const lockPath = getStoreLockPath();
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'other', at: Date.now() }));
+
+    await withServer({}, async (client) => {
+      const pendingAdd = callJson<{ ok: boolean }>(client, 'add_connection', {
+        alias: 'queued',
+        user: 'u',
+        host: 'queued.example.test',
+      });
+      // This timer only fires if the add handler yielded the event loop.
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const listStarted = Date.now();
+      await callJson(client, 'list_connections');
+      expect(Date.now() - listStarted).toBeLessThan(1_000);
+
+      // Let the queued add finish, then confirm it really ran.
+      fs.rmSync(lockPath, { force: true });
+      const added = await pendingAdd;
+      expect(added.isError).toBe(false);
+      expect(added.data.ok).toBe(true);
+    });
+
+    expect(getConnectionByAlias('queued')?.host).toBe('queued.example.test');
+  });
+
+  test('overwrite keeps fields the import entry omits', async () => {
+    upsertConnection({
+      alias: 'web',
+      user: 'tester',
+      host: 'web.example.test',
+      key_path: '/keys/k',
+      port: '2222',
+      remote_path: '/srv/app',
+    });
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ ok: boolean }>(client, 'import_connections', {
+        connections: [{ alias: 'web', user: 'tester', host: 'new.example.test' }],
+        overwrite: true,
+      });
+      expect(result.isError).toBe(false);
+      expect(result.data.ok).toBe(true);
+    });
+
+    expect(getConnectionByAlias('web')).toMatchObject({
+      host: 'new.example.test',
+      key_path: '/keys/k',
+      port: '2222',
+      remote_path: '/srv/app',
+    });
+  });
+});
+
 describe('MCP robustness', () => {
   test('survives a large inline stdin when the remote command exits before reading it', async () => {
     process.env.SSHYA_SSH_BIN = writeScript('ssh-exit-early.sh', "printf 'done\\n'; exit 0");
@@ -909,7 +1417,7 @@ describe('write_remote_file quoting', () => {
 });
 
 describe('readonly connections', () => {
-  test('write_remote_file and uploads are refused until readonly is cleared', async () => {
+  test('write_remote_file and uploads are refused while readonly is sticky', async () => {
     const marker = path.join(tempDir, `${storeCounter}-readonly-marker`);
     process.env.SSHYA_SSH_BIN = writeScript('ssh-marker.sh', `cat > /dev/null; printf ran > '${marker}'`);
     process.env.SSHYA_SCP_BIN = writeScript('scp-ok.sh', 'exit 0');
@@ -943,21 +1451,48 @@ describe('readonly connections', () => {
       expect(download.isError).toBe(false);
       expect(download.data.ok).toBe(true);
 
-      const update = await callJson<{ ok: boolean; connection: { readonly?: boolean } }>(client, 'update_connection', {
+      // Clearing the flag is a store mutation that MCP must not allow.
+      const update = await callJson<ToolError & { hint?: string }>(client, 'update_connection', {
         alias: 'web',
         readonly: false,
       });
-      expect(update.isError).toBe(false);
-      expect(update.data.connection.readonly).toBeUndefined();
+      expect(update.isError).toBe(true);
+      expect(update.data.errorKind).toBe('connection_readonly');
+      expect(update.data.hint).toContain('sshya update');
 
-      const writeAgain = await callJson<{ ok: boolean }>(client, 'write_remote_file', {
+      const overwrite = await callJson<ToolError>(client, 'add_connection', {
+        alias: 'web',
+        user: 'tester',
+        host: 'web.example.test',
+        readonly: false,
+        overwrite: true,
+      });
+      expect(overwrite.isError).toBe(true);
+      expect(overwrite.data.errorKind).toBe('connection_readonly');
+
+      // Removing it would be an indirect way to clear the flag and rewrite.
+      const removal = await callJson<ToolError & { hint?: string }>(client, 'remove_connection', { alias: 'web' });
+      expect(removal.isError).toBe(true);
+      expect(removal.data.errorKind).toBe('connection_readonly');
+      expect(removal.data.hint).toContain('sshya remove');
+      expect(getConnectionByAlias('web')?.readonly).toBe(true);
+
+      const imported = await callJson<{ invalid: Array<{ alias?: string; errorKind?: string }> }>(client, 'import_connections', {
+        overwrite: true,
+        connections: [{ alias: 'web', user: 'tester', host: 'web.example.test', readonly: false }],
+      });
+      expect(imported.isError).toBe(true);
+      expect(imported.data.invalid[0]?.errorKind).toBe('connection_readonly');
+
+      expect(getConnectionByAlias('web')?.readonly).toBe(true);
+      const writeAgain = await callJson<ToolError>(client, 'write_remote_file', {
         alias: 'web',
         path: '/tmp/config',
         content: 'hello',
       });
-      expect(writeAgain.isError).toBe(false);
-      expect(writeAgain.data.ok).toBe(true);
-      expect(fs.existsSync(marker)).toBe(true);
+      expect(writeAgain.isError).toBe(true);
+      expect(writeAgain.data.errorKind).toBe('connection_readonly');
+      expect(fs.existsSync(marker)).toBe(false);
     });
   });
 });

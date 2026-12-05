@@ -32,11 +32,15 @@ export async function showConnectionPrompt(alias?: string, options: ShowOptions 
         ok: false,
         error: `Alias not found: ${alias}`,
         suggestions: lookup.suggestions,
+        ...(lookup.hint ? { hint: lookup.hint } : {}),
       });
     } else {
       console.error(chalk.red(`Alias not found: ${alias}`));
       if (lookup.suggestions.length > 0) {
         console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+      }
+      if (lookup.hint) {
+        console.error(chalk.grey(`Hint: ${lookup.hint}.`));
       }
     }
     process.exitCode = 1;
@@ -68,6 +72,13 @@ export async function showConnectionPrompt(alias?: string, options: ShowOptions 
     ['Key', connection.key_path],
     ['Remote path', connection.remote_path],
     ['Last used', connection.lastUsed ? new Date(connection.lastUsed).toISOString() : undefined],
+    ...(connection.readonly ? [['Readonly', 'yes'] as [string, string]] : []),
+    ...(connection.link
+      ? [[
+          'Link',
+          `${connection.link.source}${connection.link.name ? ` (${connection.link.name})` : ''}`,
+        ] as [string, string]]
+      : []),
   ];
 
   const width = Math.max(...rows.map(([label]) => label.length));

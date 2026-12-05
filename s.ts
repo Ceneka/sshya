@@ -3,9 +3,10 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
-import { initDB } from './src/database';
-import { enableEscapeExit } from './src/helpers/escExit';
-import { autoSyncForCli } from './src/link/commands';
+import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
+import { linkConfigured } from './src/link/configured';
+import { jsonEnabled } from './src/output';
+import { isStoreError } from './src/storeError';
 
 /**
  * The sibling main CLI entry (`index.ts` in dev, `dist/index.js` once built),
@@ -27,9 +28,7 @@ const resolveMainEntry = (): string | undefined => {
   return undefined;
 };
 
-if (process.stdin.isTTY && process.stdout.isTTY) {
-  enableEscapeExit();
-}
+installPipeErrorHandlers();
 
 const rawArgs = process.argv.slice(2);
 const looksLikeBunShim = rawArgs[0] === 'bun' && rawArgs[1] === 'run';
@@ -42,7 +41,30 @@ if (arg === '-h' || arg === '--help') {
   process.exit(0);
 }
 
-initDB();
-await autoSyncForCli(false, { entryPath: resolveMainEntry() });
+// Cheap gate: an unlinked store must not load the link/sync module graph.
+if (linkConfigured()) {
+  const { autoSyncForCli } = await import('./src/link/autoSync');
+  await autoSyncForCli(false, { entryPath: resolveMainEntry() });
+}
 
-await connectConnectionPrompt(arg);
+try {
+  await connectConnectionPrompt(arg);
+} catch (err) {
+  if (isExitPromptError(err)) {
+    process.exit(130);
+  }
+  if (!isStoreError(err)) {
+    throw err;
+  }
+  const { default: chalk } = await import('./src/lib/color');
+  if (jsonEnabled()) {
+    const { printJson } = await import('./src/output');
+    printJson({ ok: false, errorKind: err.errorKind, error: err.message, ...(err.hint ? { hint: err.hint } : {}) });
+  } else {
+    console.error(chalk.red(`sshya: ${err.message}`));
+    if (err.hint) {
+      console.error(chalk.grey(err.hint));
+    }
+  }
+  process.exitCode = 1;
+}

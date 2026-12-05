@@ -4,24 +4,26 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Command, InvalidArgumentError } from 'commander';
 import pkg from './package.json' with { type: "json" };
-import { initDB } from './src/database';
 import { parseByteSize, type CaptureMode } from './src/helpers/capture';
+import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
 import type { HostKeyChecking } from './src/helpers/ssh';
-import { jsonEnabled } from './src/output';
+import { linkConfigured } from './src/link/configured';
+import { failCommand, jsonEnabled, printJson } from './src/output';
+import { isStoreError } from './src/storeError';
 
 const version = pkg?.version ?? '1.0.0';
 
 // Startup hot path: only commander and the tiny helpers above are evaluated up
-// front. Interactive terminal setup is skipped entirely for piped runs.
-if (process.stdin.isTTY && process.stdout.isTTY) {
-  const { enableEscapeExit } = await import('./src/helpers/escExit');
-  enableEscapeExit();
-}
+// front. Interactive key handling lives inside the prompt helpers, never at
+// process level: a global raw-mode key listener would swallow Ctrl+C instead of
+// delivering SIGINT to run/connect/copy.
 
 const program = new Command();
 
-// Initialize the store lazily, only when a command actually runs. `--version`,
-// `--help`, and a bare `sshya` must not create or rewrite the database.
+// The store opens lazily inside the command module: `readDB()` tolerates a
+// missing file and the atomic writer creates the directory, so `--version`,
+// `--help`, a bare `sshya`, and read-only commands never initialize or rewrite
+// it.
 // Commands that read connections refresh linked (lazybackup) entries first.
 // The refresh is TTL-gated, time-boxed, and falls back to the cached store.
 // After the first successful sync it runs detached, so a slow lazybackup never
@@ -35,9 +37,10 @@ program.hook('preAction', async (_thisCommand, actionCommand) => {
   if (commandName === 'about' || commandName === 'path') {
     return;
   }
-  initDB();
-  if (AUTO_SYNC_COMMANDS.has(commandName) && actionCommand.parent?.name() !== 'link') {
-    const { autoSyncForCli } = await import('./src/link/commands');
+  // Cheap gate: an unlinked store must not load the link/sync module graph
+  // (about 30 KiB across lazybackup, device key, sync, and commands).
+  if (AUTO_SYNC_COMMANDS.has(commandName) && actionCommand.parent?.name() !== 'link' && linkConfigured()) {
+    const { autoSyncForCli } = await import('./src/link/autoSync');
     // process.argv[1] is this CLI entry (index.ts in dev, dist/index.js once
     // built); bundled chunks cannot locate it from their own import.meta.url.
     await autoSyncForCli(jsonEnabled(actionCommand.opts().json === true), { entryPath: process.argv[1] });
@@ -76,21 +79,30 @@ const parseTruncateMode = (value: string): CaptureMode => {
  * through to "no timeout" on a typo would silently disable that safety net.
  */
 const parseTimeoutSeconds = (value: string): string => {
-  const seconds = Number(value);
+  const trimmed = value.trim();
+  // Number('') is 0: an empty value must be rejected instead of silently
+  // disabling the timeout.
+  if (!trimmed) {
+    throw new InvalidArgumentError('Expected a non-negative number of seconds (0 disables the timeout).');
+  }
+  const seconds = Number(trimmed);
   if (!Number.isFinite(seconds) || seconds < 0) {
     throw new InvalidArgumentError('Expected a non-negative number of seconds (0 disables the timeout).');
   }
-  return value;
+  return trimmed;
 };
 
 const resolveHostKeyChecking = async (options: {
   acceptNewHostKey?: boolean;
   strictHostKey?: boolean;
+  json?: boolean;
 }): Promise<HostKeyChecking | undefined> => {
   if (options.acceptNewHostKey && options.strictHostKey) {
-    const { default: chalk } = await import('./src/lib/color');
-    console.error(chalk.red('--accept-new-host-key and --strict-host-key are mutually exclusive.'));
-    process.exit(1);
+    failCommand(
+      '--accept-new-host-key and --strict-host-key are mutually exclusive.',
+      'invalid_input',
+      jsonEnabled(options.json),
+    );
   }
   if (options.acceptNewHostKey) {
     return 'accept-new';
@@ -169,7 +181,7 @@ program
   .option('-d, --download', 'Copy from the remote host to a local destination')
   .option('-r, --recursive', 'Copy directories recursively')
   .option('-p, --preserve', 'Preserve modification times, access times, and modes')
-  .option('--timeout <seconds>', 'Abort the transfer after this many seconds')
+  .option('--timeout <seconds>', 'Abort the transfer after this many seconds (0 disables the 300s non-interactive default)', parseTimeoutSeconds)
   .option('--no-reuse', 'Open a fresh connection instead of reusing the pooled one')
   .option('--accept-new-host-key', 'Trust an unknown host key on first contact (TOFU)')
   .option('--strict-host-key', 'Fail if the host key is not already known')
@@ -189,7 +201,9 @@ program
       download: !!options.download,
       recursive: !!options.recursive,
       preserve: !!options.preserve,
-      timeoutMs: secondsToMs(options.timeout),
+      // parseTimeoutSeconds validated the value; keep an explicit 0 so it can
+      // disable the non-interactive default (secondsToMs maps 0 to undefined).
+      timeoutMs: options.timeout === undefined ? undefined : Math.round(Number(options.timeout) * 1000),
       reuse: options.reuse !== false,
       hostKeyChecking: await resolveHostKeyChecking(options),
       json: !!options.json,
@@ -296,7 +310,7 @@ program
 program
   .command('test [alias]')
   .description('Test an SSH connection by alias')
-  .option('--timeout <seconds>', 'Abort the test after this many seconds', '5')
+  .option('--timeout <seconds>', 'Abort the test after this many seconds', parseTimeoutSeconds, '5')
   .option('--no-reuse', 'Open a fresh connection instead of reusing the pooled one')
   .option('--accept-new-host-key', 'Trust an unknown host key on first contact (TOFU)')
   .option('--strict-host-key', 'Fail if the host key is not already known')
@@ -341,7 +355,7 @@ program
   .command('doctor')
   .description('Check the local SSH setup, stored keys, pool, and optionally probe every connection')
   .option('--probe', 'Run `true` on every stored connection')
-  .option('--timeout <seconds>', 'Probe timeout in seconds', '5')
+  .option('--timeout <seconds>', 'Probe timeout in seconds', parseTimeoutSeconds, '5')
   .option('--accept-new-host-key', 'Trust unknown host keys while probing (TOFU)')
   .option('--json', 'Machine-readable JSON output')
   .action(async (options: {
@@ -366,9 +380,8 @@ program
   .option('--json', 'Machine-readable JSON output')
   .action(async (file: string | undefined, options: { strategy?: string; json?: boolean }) => {
     if (!file) {
-      const { default: chalk } = await import('./src/lib/color');
-      console.error(chalk.red('File is required. Use - to read from stdin.'));
-      process.exit(1);
+      failCommand('File is required. Use - to read from stdin.', 'invalid_input', jsonEnabled(options.json));
+      return;
     }
     const { importConnectionsPrompt } = await import('./src/connection/import');
     return importConnectionsPrompt(file, {
@@ -399,12 +412,16 @@ program
   .description('Start the sshya MCP server on stdio for agent integrations')
   .option('--aliases <patterns>', 'Only expose these aliases (comma-separated, supports simple globs like stg-*)')
   .option('--read-only', 'Expose read-only tools only: no store mutations, remote file writes, or uploads')
+  .option('--lock-store', 'Refuse add/update/remove/import; remote execution and file writes stay available')
   .option('--feedback', 'Opt in to the report_issue tool so agents can report sshya problems (saved locally)')
-  .action(async (options: { aliases?: string; readOnly?: boolean; feedback?: boolean }) => {
+  .action(async (options: { aliases?: string; readOnly?: boolean; lockStore?: boolean; feedback?: boolean }) => {
     const { runMcpServer } = await import('./src/mcp/server');
     await runMcpServer({
-      aliases: options.aliases?.trim() ? options.aliases : undefined,
+      // Presence matters: `--aliases ""` is an empty allowlist (deny all),
+      // distinct from omitting the option.
+      aliases: options.aliases,
       readOnly: options.readOnly === true ? true : undefined,
+      lockStore: options.lockStore === true ? true : undefined,
       feedback: options.feedback === true ? true : undefined,
     });
   });
@@ -468,7 +485,7 @@ program
 program
   .command('__sync', { hidden: true })
   .description('Internal: refresh linked connections in the background')
-  .action(async () => (await import('./src/link/commands')).backgroundSyncCommand());
+  .action(async () => (await import('./src/link/autoSync')).backgroundSyncCommand());
 
 program
   .command('path')
@@ -511,9 +528,43 @@ async function runFromProcess() {
   // Clean Bun compile shim arguments (e.g., "bun run index.ts") when running the compiled binary
   const rawArgs = process.argv.slice(2);
   const userArgs = normalizeUserArgs(rawArgs);
+  // The MCP server owns stdout: leave EPIPE handling to the protocol/server
+  // instead of tearing the process down from a stream listener.
+  if (userArgs[0] !== 'mcp') {
+    installPipeErrorHandlers();
+  }
   // Reconstruct argv array expected by commander: [node, script, ...userArgs]
   const argvForCommander: string[] = [process.argv[0] ?? '', process.argv[1] ?? '', ...userArgs];
-  await program.parseAsync(argvForCommander);
+  try {
+    await program.parseAsync(argvForCommander);
+  } catch (err) {
+    // Ctrl+C / Esc at an interactive prompt is a cancellation, not a failure.
+    if (isExitPromptError(err)) {
+      process.exit(130);
+    }
+    // A corrupt/busy/read-only store is a user-facing condition, not a crash:
+    // print the path and the fix instead of a stack trace.
+    if (!isStoreError(err)) {
+      throw err;
+    }
+    const json = jsonEnabled() || userArgs.includes('--json');
+    const payload = {
+      ok: false,
+      errorKind: err.errorKind,
+      error: err.message,
+      ...(err.hint ? { hint: err.hint } : {}),
+    };
+    if (json) {
+      printJson(payload);
+    } else {
+      const { default: chalk } = await import('./src/lib/color');
+      console.error(chalk.red(`sshya: ${err.message}`));
+      if (err.hint) {
+        console.error(chalk.grey(err.hint));
+      }
+    }
+    process.exitCode = 1;
+  }
 }
 
 /**
@@ -538,7 +589,9 @@ const isMainModule = (): boolean => {
     return false;
   }
   try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+    // Node resolves the entry (following npm bin symlinks) before loading it,
+    // so its module URL is already the real path. Only argv[1] needs resolving.
+    return realpathSync(entry) === fileURLToPath(import.meta.url);
   } catch {
     return false;
   }

@@ -1,10 +1,11 @@
 import chalk from '../lib/color';
-import { getConnectionByAlias, LinkedConnectionError, updateConnection, type Connection } from '../database';
-import { enableEscapeExit } from '../helpers/escExit';
+import { getConnectionByAlias, updateConnection, type Connection } from '../database';
+import { cancelPrompt, confirmPostSaveTest, isPromptCancellation } from '../helpers/promptCancel';
 import { selectAlias } from '../helpers/selectAlias';
-import { jsonEnabled, printJson } from '../output';
-import { loadConnectionSchema } from '../schema';
-import { testConnection } from './test';
+import { errorKindOf, jsonEnabled, printJson } from '../output';
+import { InvalidConnectionInputError, isValidPortValue, loadConnectionSchema } from '../schema';
+import { isStoreError } from '../storeError';
+import { summarizeTestResult, testConnection, type TestResult } from './test';
 
 export interface UpdateOptions {
   user?: string;
@@ -30,6 +31,19 @@ const applyUpdates = async (
   connection: Connection,
   options: UpdateOptions,
 ): Promise<{ alias: string; user: string; host: string; port?: string; key_path?: string; remote_path?: string }> => {
+  // Only validate what the user actually changes. A legacy store can hold an
+  // invalid port such as "abc"; that must not make an unrelated `--user` edit
+  // fail with a generic port error.
+  if (
+    options.port === undefined
+    && connection.port !== undefined
+    && !isValidPortValue(connection.port)
+  ) {
+    throw new InvalidConnectionInputError(
+      `Stored port '${connection.port}' is invalid; pass --port to fix it.`,
+    );
+  }
+
   const merged = {
     alias: options.newAlias ?? connection.alias,
     user: options.user ?? connection.user,
@@ -42,32 +56,39 @@ const applyUpdates = async (
   const connectionSchema = await loadConnectionSchema();
   const parsed = connectionSchema.safeParse(merged);
   if (!parsed.success) {
-    throw new Error(parsed.error.issues.map(issue => issue.message).join(', '));
+    throw new InvalidConnectionInputError(parsed.error.issues.map(issue => issue.message).join(', '));
   }
 
   return {
     alias: parsed.data.alias,
     user: parsed.data.user,
     host: parsed.data.host,
-    port: parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
+    port: parsed.data.port !== undefined ? String(Number(parsed.data.port)) : undefined,
     key_path: parsed.data.key_path,
     remote_path: parsed.data.remote_path,
   };
 };
 
-const runPostUpdateTest = async (connection: Connection, json: boolean): Promise<boolean> => {
+const reportTestResult = (result: TestResult): void => {
+  if (result.ok) {
+    console.log(chalk.green('Connection successful!'));
+    return;
+  }
+  console.error(chalk.red('Connection failed.'));
+  if (result.stderr.trim()) {
+    console.error(chalk.grey(result.stderr.trim()));
+  }
+  if (result.hint) {
+    console.error(chalk.grey(`Hint: ${result.hint}`));
+  }
+};
+
+const runPostUpdateTest = async (connection: Connection, json: boolean): Promise<TestResult> => {
   const result = await testConnection(connection, { json });
   if (!json) {
-    if (result.ok) {
-      console.log(chalk.green('Connection successful!'));
-    } else {
-      console.error(chalk.red('Connection failed.'));
-      if (result.stderr.trim()) {
-        console.error(chalk.grey(result.stderr.trim()));
-      }
-    }
+    reportTestResult(result);
   }
-  return result.ok;
+  return result;
 };
 
 export async function updateConnectionPrompt(alias?: string, options: UpdateOptions = {}): Promise<void> {
@@ -110,7 +131,6 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
       process.exit(1);
     }
 
-    const cleanup = enableEscapeExit();
     try {
       const { prompt } = await import('../lib/prompts');
       const answers = await prompt([
@@ -162,7 +182,7 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
         },
       ]);
 
-      const updated = await saveUpdate(existing.alias, {
+      const saved = await saveUpdate(existing.alias, {
         user: answers.user as string | undefined,
         host: answers.host as string | undefined,
         port: answers.port as string | undefined,
@@ -171,49 +191,67 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
         newAlias: answers.alias as string | undefined,
       }, json);
 
-      if (!updated) {
+      if (!saved) {
         return;
       }
 
-      const { test } = await prompt([
-        {
-          type: 'confirm',
-          name: 'test',
-          message: 'Do you want to test the updated connection now?',
-          default: true,
-        },
-      ]);
-
-      if (test) {
-        const ok = await runPostUpdateTest(updated, json);
-        if (!ok) {
+      if (await confirmPostSaveTest('Do you want to test the updated connection now?')) {
+        const result = await runPostUpdateTest(saved.connection, json);
+        if (!result.ok) {
           process.exitCode = 1;
         }
       }
-    } finally {
-      cleanup();
+    } catch (error) {
+      // The prompt restored the terminal before rejecting. Ctrl+C / Esc is a
+      // cancellation (stderr + 130), not a command failure.
+      if (isPromptCancellation(error)) {
+        cancelPrompt();
+      }
+      throw error;
     }
-    return;
-  }
-
-  const updated = await saveUpdate(existing.alias, options, json);
-  if (!updated) {
     return;
   }
 
   if (options.test) {
-    const ok = await runPostUpdateTest(updated, json);
-    if (!ok) {
+    // Defer the success payload until the test finishes so JSON callers see the
+    // outcome even though the connection is already saved.
+    const saved = await saveUpdate(existing.alias, options, json, json);
+    if (!saved) {
+      return;
+    }
+
+    const result = await testConnection(saved.connection, { json });
+    if (json) {
+      printJson({
+        ok: result.ok,
+        saved: true,
+        renamed: saved.renamed,
+        connection: saved.connection,
+        test: summarizeTestResult(result),
+      });
+    } else {
+      reportTestResult(result);
+    }
+    if (!result.ok) {
       process.exitCode = 1;
     }
+    return;
   }
+
+  await saveUpdate(existing.alias, options, json);
+}
+
+interface SavedUpdate {
+  connection: Connection;
+  renamed: boolean;
 }
 
 const saveUpdate = async (
   alias: string,
   options: UpdateOptions,
   json: boolean,
-): Promise<Connection | undefined> => {
+  deferJson = false,
+): Promise<SavedUpdate | undefined> => {
   try {
     const existing = getConnectionByAlias(alias);
     if (!existing) {
@@ -232,23 +270,34 @@ const saveUpdate = async (
     );
 
     const connection = getConnectionByAlias(next.alias)!;
+    const renamed = next.alias !== alias;
     if (json) {
-      printJson({ ok: true, connection });
+      if (!deferJson) {
+        printJson({ ok: true, connection });
+      }
     } else {
-      const renamed = next.alias !== alias;
       console.log(chalk.green(
         renamed
           ? `Connection updated successfully (renamed to "${next.alias}")`
           : 'Connection updated successfully',
       ));
     }
-    return connection;
+    return { connection, renamed };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const errorKind = errorKindOf(err);
     if (json) {
-      printJson({ ok: false, error: message, ...(err instanceof LinkedConnectionError ? { errorKind: err.errorKind } : {}) });
+      printJson({
+        ok: false,
+        error: message,
+        ...(errorKind ? { errorKind } : {}),
+        ...(isStoreError(err) && err.hint ? { hint: err.hint } : {}),
+      });
     } else {
       console.error(chalk.red(message));
+      if (isStoreError(err) && err.hint) {
+        console.error(chalk.grey(err.hint));
+      }
     }
     process.exitCode = 1;
     return undefined;

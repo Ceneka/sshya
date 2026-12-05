@@ -4,6 +4,7 @@ import { recordConnectionUsage, type Connection } from '../database';
 import { ByteCapture, defaultMaxOutputBytes, type CaptureMode } from '../helpers/capture';
 import { controlSocketStat, reuseEnabled } from '../helpers/control';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
+import { installSignalForwarding } from '../helpers/signals';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { buildRemoteCommandLine, buildSshArgs, type HostKeyChecking } from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
@@ -32,12 +33,24 @@ export interface RunOptions {
   stderrMaxOutputBytes?: number;
   /** Keep the start, the end, or both ends of a truncated stream (default head). */
   outputMode?: CaptureMode;
+  /**
+   * Keep the exact stdout bytes on the result (`stdoutBuffer`). MCP file tools
+   * need byte-exact reads to reject non-UTF-8 content; ordinary CLI/MCP callers
+   * do not pay for this buffer.
+   */
+  captureStdoutBytes?: boolean;
   /** Bytes to send to the remote command's stdin. */
   stdin?: string | Buffer;
   /** Stream this readable into the remote command's stdin (CLI pipe mode). */
   stdinStream?: NodeJS.ReadableStream;
   /** Force stdin to be ignored, even when a stream is available. */
   noStdin?: boolean;
+  /**
+   * Forward SIGINT/SIGTERM/SIGHUP from this process to the ssh client's
+   * process group while it runs. CLI-only: the MCP server must never install
+   * these handlers (or exit the process on a signal).
+   */
+  forwardSignals?: boolean;
   json?: boolean;
 }
 
@@ -52,6 +65,11 @@ export interface RunResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  /**
+   * Exact stdout bytes, only present when `captureStdoutBytes` was requested.
+   * It is never part of the compact MCP/CLI payloads.
+   */
+  stdoutBuffer?: Buffer;
   stdoutBytes: number;
   stderrBytes: number;
   stdoutLines: number;
@@ -99,6 +117,21 @@ export const resolveRunTimeoutMs = (
 
 const STDERR_CAPTURE_LIMIT = 16 * 1024;
 
+/**
+ * `close` is emitted only after every stdio stream is closed. With
+ * ControlMaster=auto the master forked by the first client can inherit that
+ * client's stdout/stderr and keep them open while the remote channel lives, so
+ * a killed client may emit `exit` but never `close`. After `exit` we wait this
+ * long for buffered output, then drop our pipe ends and settle anyway.
+ */
+const STDIO_DRAIN_MS = 100;
+
+/** Grace between SIGTERM and SIGKILL when a timed-out client ignores SIGTERM. */
+const SIGTERM_GRACE_MS = 500;
+
+/** Last-resort settle delay after SIGKILL if the child never emits `exit`. */
+const KILL_SETTLE_MS = 500;
+
 const resolveSshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh';
 
 /**
@@ -139,6 +172,9 @@ export const executeSshCommand = (
   const stdoutCapture = mode === 'capture'
     ? new ByteCapture({ maxBytes: maxOutputBytes, mode: outputMode })
     : undefined;
+  const stdoutChunks: Buffer[] = [];
+  let stdoutBuffered = 0;
+  const keepStdoutBytes = options.captureStdoutBytes === true && mode === 'capture';
   const stderrCapture = new ByteCapture({
     maxBytes: stderrMaxOutputBytes,
     mode: outputMode,
@@ -186,9 +222,18 @@ export const executeSshCommand = (
     let timedOut = false;
     let settled = false;
     let spawnError: string | undefined;
+    const uninstallSignals = options.forwardSignals === true
+      ? installSignalForwarding(killChild)
+      : undefined;
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
       stdoutCapture?.write(chunk);
+      if (keepStdoutBytes && stdoutBuffered < maxOutputBytes) {
+        const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+        const take = Math.min(buffer.length, maxOutputBytes - stdoutBuffered);
+        stdoutChunks.push(take === buffer.length ? buffer : buffer.subarray(0, take));
+        stdoutBuffered += take;
+      }
     });
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -224,6 +269,8 @@ export const executeSshCommand = (
 
     let killTimer: NodeJS.Timeout | undefined;
     let forceKillTimer: NodeJS.Timeout | undefined;
+    let settleTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
 
     if (timeoutMs) {
       killTimer = setTimeout(() => {
@@ -232,10 +279,10 @@ export const executeSshCommand = (
         forceKillTimer = setTimeout(() => {
           killChild('SIGKILL');
           // Guarantee progress even if a helper escaped the process group and
-          // keeps the stdio pipes open.
-          const settleTimer = setTimeout(() => finish(null, 'SIGKILL'), 500);
+          // keeps the stdio pipes open (and `exit` never arrives).
+          settleTimer = setTimeout(() => finish(null, 'SIGKILL'), KILL_SETTLE_MS);
           settleTimer.unref?.();
-        }, 2000);
+        }, SIGTERM_GRACE_MS);
         forceKillTimer.unref?.();
       }, timeoutMs);
     }
@@ -247,6 +294,16 @@ export const executeSshCommand = (
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      if (drainTimer) clearTimeout(drainTimer);
+      uninstallSignals?.();
+
+      // Drop our ends of the pipes. A ControlMaster that outlived the client
+      // can hold the write ends open forever, and an open read handle keeps
+      // the CLI (or MCP server) event loop alive.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
 
       if (activeStdinStream) {
         activeStdinStream.unpipe();
@@ -293,6 +350,7 @@ export const executeSshCommand = (
         signal,
         stdout,
         stderr,
+        ...(keepStdoutBytes ? { stdoutBuffer: Buffer.concat(stdoutChunks) } : {}),
         stdoutBytes: stdoutCapture?.totalBytes ?? 0,
         stderrBytes: stderrCapture.totalBytes,
         stdoutLines: stdoutCapture?.lineCount ?? 0,
@@ -311,6 +369,19 @@ export const executeSshCommand = (
     child.on('error', (error: Error) => {
       spawnError = error.message;
       finish(-1, null);
+    });
+    // `exit` fires when the process is gone; `close` waits for the stdio
+    // streams. Give the pipe a short drain so a normal exit still delivers its
+    // buffered output, then settle without waiting for a master that may keep
+    // the pipes open forever. `close` cancels the drain when it arrives in time.
+    child.on('exit', (code, signal) => {
+      if (settled || drainTimer) {
+        return;
+      }
+      drainTimer = setTimeout(() => {
+        drainTimer = undefined;
+        finish(code, signal);
+      }, STDIO_DRAIN_MS);
     });
     child.on('close', (code, signal) => finish(code, signal));
   });
@@ -387,6 +458,9 @@ export async function runConnectionPrompt(
       // only keeps stderr, so its old head behavior is irrelevant there.
       ...(options.outputMode === undefined ? { outputMode: json ? 'headtail' : 'head' } : {}),
       ...(forwardStdin ? { stdinStream: process.stdin } : {}),
+      // The CLI owns the terminal: relay Ctrl+C / SIGTERM to the detached ssh
+      // client instead of leaving it (and the remote command) running.
+      forwardSignals: true,
     },
     mode,
   );

@@ -1,9 +1,10 @@
 import chalk from '../lib/color';
 import { getConnectionByAlias, upsertConnection, type Connection } from '../database';
-import { enableEscapeExit } from '../helpers/escExit';
-import { jsonEnabled, printJson } from '../output';
-import { loadConnectionSchema } from '../schema';
-import { testConnection } from './test';
+import { cancelPrompt, confirmPostSaveTest, isPromptCancellation } from '../helpers/promptCancel';
+import { errorKindOf, jsonEnabled, printJson } from '../output';
+import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
+import { isStoreError } from '../storeError';
+import { summarizeTestResult, testConnection, type TestResult } from './test';
 
 export interface AddOptions {
   user?: string;
@@ -46,32 +47,39 @@ const normalizeAddInput = async (
   });
 
   if (!parsed.success) {
-    throw new Error(parsed.error.issues.map(issue => issue.message).join(', '));
+    throw new InvalidConnectionInputError(parsed.error.issues.map(issue => issue.message).join(', '));
   }
 
   return {
     alias: parsed.data.alias,
     user: parsed.data.user,
     host: parsed.data.host,
-    port: parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
+    port: parsed.data.port !== undefined ? String(Number(parsed.data.port)) : undefined,
     key_path: parsed.data.key_path,
     remote_path: parsed.data.remote_path,
   };
 };
 
-const runPostSaveTest = async (connection: Connection, json: boolean): Promise<boolean> => {
+const reportTestResult = (result: TestResult): void => {
+  if (result.ok) {
+    console.log(chalk.green('Connection successful!'));
+    return;
+  }
+  console.error(chalk.red('Connection failed.'));
+  if (result.stderr.trim()) {
+    console.error(chalk.grey(result.stderr.trim()));
+  }
+  if (result.hint) {
+    console.error(chalk.grey(`Hint: ${result.hint}`));
+  }
+};
+
+const runPostSaveTest = async (connection: Connection, json: boolean): Promise<TestResult> => {
   const result = await testConnection(connection, { json });
   if (!json) {
-    if (result.ok) {
-      console.log(chalk.green('Connection successful!'));
-    } else {
-      console.error(chalk.red('Connection failed.'));
-      if (result.stderr.trim()) {
-        console.error(chalk.grey(result.stderr.trim()));
-      }
-    }
+    reportTestResult(result);
   }
-  return result.ok;
+  return result;
 };
 
 export async function addConnectionPrompt(
@@ -95,7 +103,6 @@ export async function addConnectionPrompt(
       process.exit(1);
     }
 
-    const cleanup = enableEscapeExit();
     try {
       const { prompt } = await import('../lib/prompts');
       const answers = await prompt([
@@ -144,7 +151,7 @@ export async function addConnectionPrompt(
         return;
       }
 
-      const connection = await saveConnection(alias, String(answers.host ?? ''), {
+      const saved = await saveConnection(alias, String(answers.host ?? ''), {
         user: answers.user as string | undefined,
         port: answers.port as string | undefined,
         key: answers.key_path as string | undefined,
@@ -152,42 +159,59 @@ export async function addConnectionPrompt(
         force: options.force,
       }, json);
 
-      if (!connection) {
+      if (!saved) {
         return;
       }
 
-      const { test } = await prompt([
-        {
-          type: 'confirm',
-          name: 'test',
-          message: 'Do you want to test the new connection now?',
-          default: true,
-        },
-      ]);
-
-      if (test) {
-        const ok = await runPostSaveTest(connection, json);
-        if (!ok) {
+      if (await confirmPostSaveTest('Do you want to test the new connection now?')) {
+        const result = await runPostSaveTest(saved.connection, json);
+        if (!result.ok) {
           process.exitCode = 1;
         }
       }
-    } finally {
-      cleanup();
+    } catch (error) {
+      // The prompt restored the terminal before rejecting. Ctrl+C / Esc is a
+      // cancellation (stderr + 130), not a command failure.
+      if (isPromptCancellation(error)) {
+        cancelPrompt();
+      }
+      throw error;
     }
-    return;
-  }
-
-  const connection = await saveConnection(alias!, target, options, json);
-  if (!connection) {
     return;
   }
 
   if (options.test) {
-    const ok = await runPostSaveTest(connection, json);
-    if (!ok) {
+    // Defer the success payload until the test finishes so JSON callers see the
+    // outcome even though the connection is already saved.
+    const saved = await saveConnection(alias!, target, options, json, json);
+    if (!saved) {
+      return;
+    }
+
+    const result = await testConnection(saved.connection, { json });
+    if (json) {
+      printJson({
+        ok: result.ok,
+        saved: true,
+        created: saved.created,
+        connection: saved.connection,
+        test: summarizeTestResult(result),
+      });
+    } else {
+      reportTestResult(result);
+    }
+    if (!result.ok) {
       process.exitCode = 1;
     }
+    return;
   }
+
+  await saveConnection(alias!, target, options, json);
+}
+
+interface SavedConnection {
+  connection: Connection;
+  created: boolean;
 }
 
 const saveConnection = async (
@@ -195,14 +219,17 @@ const saveConnection = async (
   target: string | undefined,
   options: AddOptions,
   json: boolean,
-): Promise<Connection | undefined> => {
+  deferJson = false,
+): Promise<SavedConnection | undefined> => {
   try {
     const input = await normalizeAddInput(alias, target, options);
     const existed = Boolean(getConnectionByAlias(input.alias));
     const connection = upsertConnection(input, options.force === true);
 
     if (json) {
-      printJson({ ok: true, created: !existed, connection });
+      if (!deferJson) {
+        printJson({ ok: true, created: !existed, connection });
+      }
     } else {
       console.log(chalk.green(
         existed
@@ -211,13 +238,22 @@ const saveConnection = async (
       ));
     }
 
-    return connection;
+    return { connection, created: !existed };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const errorKind = errorKindOf(err);
     if (json) {
-      printJson({ ok: false, error: message });
+      printJson({
+        ok: false,
+        error: message,
+        ...(errorKind ? { errorKind } : {}),
+        ...(isStoreError(err) && err.hint ? { hint: err.hint } : {}),
+      });
     } else {
       console.error(chalk.red(message));
+      if (isStoreError(err) && err.hint) {
+        console.error(chalk.grey(err.hint));
+      }
     }
     process.exitCode = 1;
     return undefined;

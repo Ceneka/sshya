@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import chalk from '../lib/color';
 import { getConnections, type Connection } from '../database';
 import {
@@ -7,7 +7,7 @@ import {
   getControlDir,
   isMultiplexingSupported,
 } from '../helpers/control';
-import { jsonEnabled, printJson } from '../output';
+import { failCommand, jsonEnabled, printJson } from '../output';
 
 export interface PoolEntry {
   alias: string;
@@ -25,52 +25,226 @@ export interface PoolStatus {
 
 const sshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh';
 
-const inspect = (connection: Connection): PoolEntry => {
-  const socket = controlSocketPath(connection);
-  const target = controlTarget(connection);
+/** Aliases that share a target share one ControlMaster socket. */
+const PROBE_CONCURRENCY = 8;
+const PROBE_TIMEOUT_MS = 2000;
+const PROBE_OUTPUT_LIMIT = 16 * 1024;
 
-  const result = spawnSync(sshBinary(), ['-S', socket, '-O', 'check', target], {
-    encoding: 'utf8',
-    timeout: 3000,
+interface ControlProbeResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface SocketGroup {
+  socket: string;
+  target: string;
+  aliases: string[];
+}
+
+/**
+ * Run one `ssh -O check|exit` probe with a hard timeout.
+ *
+ * The old code used one blocking `spawnSync` per alias (3 s check, 5 s exit),
+ * so a single wedged master made `pool list` pay that timeout once per alias.
+ */
+const runControlProbe = (args: string[], timeoutMs: number): Promise<ControlProbeResult> => {
+  return new Promise(resolve => {
+    let child: ChildProcess;
+    try {
+      child = spawn(sshBinary(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ status: null, stdout: '', stderr: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const append = (current: string, chunk: Buffer | string): string =>
+      current.length >= PROBE_OUTPUT_LIMIT ? current : current + chunk.toString();
+
+    const finish = (status: number | null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+      // A probe can leave a grandchild (or a script wrapper) holding the pipe
+      // write ends. Destroy our read ends and unref the child so the CLI can
+      // exit as soon as the timeout resolves instead of waiting for them.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      finish(null);
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdout = append(stdout, chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderr = append(stderr, chunk);
+    });
+    child.on('error', (error: Error) => {
+      stderr = stderr || error.message;
+      finish(null);
+    });
+    child.on('close', (code: number | null) => finish(code));
   });
+};
 
-  const output = `${result.stderr ?? ''}${result.stdout ?? ''}`;
+const groupBySocket = (connections: Connection[]): SocketGroup[] => {
+  const groups = new Map<string, SocketGroup>();
+
+  for (const connection of connections) {
+    const socket = controlSocketPath(connection);
+    const existing = groups.get(socket);
+    if (existing) {
+      existing.aliases.push(connection.alias);
+      continue;
+    }
+    groups.set(socket, {
+      socket,
+      target: controlTarget(connection),
+      aliases: [connection.alias],
+    });
+  }
+
+  return [...groups.values()];
+};
+
+const mapLimit = async <T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> => {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  const run = async (): Promise<void> => {
+    while (true) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) {
+        return;
+      }
+      results[index] = await worker(items[index]!);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
+};
+
+interface SocketState {
+  alive: boolean;
+  pid?: number;
+}
+
+const inspectSocket = async (group: SocketGroup): Promise<SocketState> => {
+  const result = await runControlProbe(
+    ['-S', group.socket, '-O', 'check', group.target],
+    PROBE_TIMEOUT_MS,
+  );
+
+  const output = `${result.stderr}${result.stdout}`;
   const pidMatch = /pid=(\d+)/.exec(output);
 
   return {
-    alias: connection.alias,
-    target,
-    socket,
     alive: result.status === 0,
     ...(pidMatch?.[1] ? { pid: Number(pidMatch[1]) } : {}),
   };
 };
 
-export const poolStatus = (): PoolStatus => ({
-  supported: isMultiplexingSupported(),
-  dir: getControlDir(),
-  entries: getConnections().map(inspect),
-});
+export const poolStatus = async (): Promise<PoolStatus> => {
+  const connections = getConnections();
+  const groups = groupBySocket(connections);
+  const states = await mapLimit(groups, PROBE_CONCURRENCY, inspectSocket);
+  const stateBySocket = new Map(groups.map((group, index) => [group.socket, states[index]!]));
 
-const closeOne = (alias: string): { alias: string; closed: boolean; message: string } => {
-  const connection = getConnections().find(candidate => candidate.alias === alias);
-  if (!connection) {
-    return { alias, closed: false, message: `Alias not found: ${alias}` };
+  return {
+    supported: isMultiplexingSupported(),
+    dir: getControlDir(),
+    entries: connections.map((connection): PoolEntry => {
+      const socket = controlSocketPath(connection);
+      const state = stateBySocket.get(socket) ?? { alive: false };
+      return {
+        alias: connection.alias,
+        target: controlTarget(connection),
+        socket,
+        alive: state.alive,
+        ...(state.pid ? { pid: state.pid } : {}),
+      };
+    }),
+  };
+};
+
+export interface PoolCloseResult {
+  alias: string;
+  closed: boolean;
+  message: string;
+}
+
+/**
+ * Close every requested alias, probing each distinct socket only once and
+ * replicating the result to the aliases that share it.
+ */
+export const poolClose = async (aliases: string[]): Promise<PoolCloseResult[]> => {
+  const byAlias = new Map(getConnections().map(connection => [connection.alias, connection]));
+  const results = new Map<string, { closed: boolean; message: string }>();
+  const groups = new Map<string, SocketGroup>();
+
+  for (const alias of aliases) {
+    const connection = byAlias.get(alias);
+    if (!connection) {
+      results.set(alias, { closed: false, message: `Alias not found: ${alias}` });
+      continue;
+    }
+
+    const socket = controlSocketPath(connection);
+    const existing = groups.get(socket);
+    if (existing) {
+      existing.aliases.push(alias);
+      continue;
+    }
+    groups.set(socket, {
+      socket,
+      target: controlTarget(connection),
+      aliases: [alias],
+    });
   }
 
-  const socket = controlSocketPath(connection);
-  const result = spawnSync(
-    sshBinary(),
-    ['-S', socket, '-O', 'exit', controlTarget(connection)],
-    { encoding: 'utf8', timeout: 5000 },
-  );
+  const groupList = [...groups.values()];
+  const closedGroups = await mapLimit(groupList, PROBE_CONCURRENCY, async group => {
+    const result = await runControlProbe(
+      ['-S', group.socket, '-O', 'exit', group.target],
+      PROBE_TIMEOUT_MS,
+    );
+    const message = `${result.stderr}${result.stdout}`.trim();
+    return {
+      closed: result.status === 0,
+      message: message || (result.status === 0 ? 'Exit request sent.' : 'No pooled connection.'),
+    };
+  });
 
-  const message = `${result.stderr ?? ''}${result.stdout ?? ''}`.trim();
-  return {
-    alias,
-    closed: result.status === 0,
-    message: message || (result.status === 0 ? 'Exit request sent.' : 'No pooled connection.'),
-  };
+  groupList.forEach((group, index) => {
+    const outcome = closedGroups[index]!;
+    for (const alias of group.aliases) {
+      results.set(alias, outcome);
+    }
+  });
+
+  return aliases.map(alias => ({ alias, ...results.get(alias)! }));
 };
 
 export interface PoolCommandOptions {
@@ -87,7 +261,7 @@ export async function poolCommand(
   const normalizedAction = (action ?? 'list').toLowerCase();
 
   if (normalizedAction === 'list' || normalizedAction === 'status') {
-    const status = poolStatus();
+    const status = await poolStatus();
     if (json) {
       printJson(status);
       return;
@@ -123,9 +297,7 @@ export async function poolCommand(
 
     if (aliases.length === 0) {
       if (!options.all) {
-        console.error(chalk.red('Specify an alias, or pass --all.'));
-        process.exitCode = 1;
-        return;
+        failCommand('Specify an alias, or pass --all.', 'invalid_input', json);
       }
 
       if (json) {
@@ -136,7 +308,7 @@ export async function poolCommand(
       return;
     }
 
-    const results = aliases.map(closeOne);
+    const results = await poolClose(aliases);
     const ok = results.every(result => result.closed || !result.message.startsWith('Alias not found'));
 
     if (json) {
@@ -152,7 +324,11 @@ export async function poolCommand(
     return;
   }
 
-  console.error(chalk.red(`Unknown pool action: ${action}`));
-  console.error(chalk.grey('Usage: sshya pool [list|close] [alias] [--all]'));
+  if (json) {
+    printJson({ ok: false, error: `Unknown pool action: ${action}`, errorKind: 'invalid_input' });
+  } else {
+    console.error(chalk.red(`Unknown pool action: ${action}`));
+    console.error(chalk.grey('Usage: sshya pool [list|close] [alias] [--all]'));
+  }
   process.exitCode = 1;
 }

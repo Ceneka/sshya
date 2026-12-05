@@ -26,11 +26,32 @@ export interface SshOptionArgsOptions {
 }
 
 export interface SshArgsOptions extends SshOptionArgsOptions {
-  /** Allocate a TTY (`-t`). Agents should leave this off (`-T`). */
+  /**
+   * Allocate a TTY. Non-interactive callers get `-tt`, which forces OpenSSH to
+   * allocate one even when local stdin is not a terminal (the MCP server always
+   * pipes/ignores stdin). Agents should leave this off (`-T`).
+   */
   tty?: boolean;
+  /** Use `-t` instead of `-tt` (interactive login sessions with a real terminal). */
+  interactiveTty?: boolean;
   /** Include the stored port (`-p`). Defaults to true. */
   port?: boolean;
 }
+
+/**
+ * MCP host-key policy. An explicit caller flag wins; otherwise the operator's
+ * `SSHYA_HOST_KEY_CHECKING` applies, and the MCP default is first-contact trust.
+ * `false` must force `strict` even when the environment asks for `accept-new`.
+ */
+export const resolveMcpHostKeyChecking = (acceptNewHostKey?: boolean): HostKeyChecking => {
+  if (acceptNewHostKey === true) {
+    return 'accept-new';
+  }
+  if (acceptNewHostKey === false) {
+    return 'strict';
+  }
+  return envHostKeyChecking() ?? 'accept-new';
+};
 
 const envHostKeyChecking = (): HostKeyChecking | undefined => {
   const value = process.env.SSHYA_HOST_KEY_CHECKING?.trim().toLowerCase();
@@ -113,7 +134,7 @@ export const buildSshArgs = (connection: Connection, options: SshArgsOptions = {
     args.push('-p', String(connection.port));
   }
 
-  args.push(options.tty ? '-t' : '-T');
+  args.push(options.tty ? (options.interactiveTty ? '-t' : '-tt') : '-T');
   args.push(...buildSshOptionArgs(connection, options));
 
   args.push(`${connection.user}@${connection.host}`);
@@ -127,30 +148,36 @@ export interface RemoteCommandOptions {
 
 /**
  * Build the single string OpenSSH passes to the remote login shell.
+ *
+ * The `cd` gets its own line with `|| exit 1` instead of `cd ... && <command>`:
+ * the command is a whole script, so `&&` would only guard its first line and a
+ * failed cd would run the remaining lines in `$HOME`, reporting their matches
+ * or exit status as if the directory had been entered. `exit 1` fails the
+ * whole shell, keeps cd's own stderr, and leaves the caller's command byte for
+ * byte (heredocs and a missing final newline included).
  */
 export const buildRemoteCommandLine = (
   connection: Connection,
   command: string,
   options: RemoteCommandOptions = {},
 ): string => {
-  const parts: string[] = [];
   const remotePath = connection.remote_path?.trim();
+  const hasCommand = command.trim().length > 0;
 
   if (options.cwd !== false && remotePath) {
-    parts.push(`cd ${quoteRemotePath(remotePath)}`);
-  }
-  if (command.trim().length > 0) {
-    parts.push(command);
+    // `--` keeps a path that starts with `-` from being parsed as a cd option.
+    const cd = `cd -- ${quoteRemotePath(remotePath)}`;
+    return hasCommand ? `${cd} || exit 1\n${command}` : cd;
   }
 
-  return parts.join(' && ');
+  return command;
 };
 
 /**
  * Arguments for a normal interactive login session (`sshya connect`).
  */
 export const buildInteractiveSshArgs = (connection: Connection): string[] => {
-  const args = buildSshArgs(connection, { tty: true, reuse: false });
+  const args = buildSshArgs(connection, { tty: true, interactiveTty: true, reuse: false });
   const remoteCommand = buildRemoteCommand({
     remotePath: connection.remote_path,
     postCommand: 'exec "$SHELL" -l',

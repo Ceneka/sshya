@@ -13,7 +13,9 @@ import {
   updateConnection,
   type Connection,
 } from '../database';
-import { loadLinkConfig, readLinkState, resolveLocalKeyPath, saveLinkConfig } from './config';
+import { loadLinkConfig, readLinkState, readStoredLinkConfig, resolveLocalKeyPath, saveLinkConfig, deleteLinkConfig } from './config';
+import { linkRevokeCommand, linkUnsetCommand } from './commands';
+import { acquireSyncLockOwner, releaseSyncLock } from './background';
 import { fetchLazybackupSnapshot, LinkFetchError, type FetchLike, type LazybackupServer } from './lazybackup';
 import { aliasFromName, autoSync, planSync, syncLink } from './sync';
 import { ensureDeviceKey, getDeviceKeyPath, publicKeyFingerprint, readDeviceKey } from './deviceKey';
@@ -146,6 +148,115 @@ describe('planSync', () => {
     expect(next.map(c => [c.link?.id, c.alias])).toEqual([['a', 'db'], ['b', 'db-2']]);
   });
 
+  test('a new duplicate name cannot steal a linked server alias', () => {
+    const local: Connection[] = [{
+      id: 7,
+      alias: 'web',
+      user: 'root',
+      host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 'zzz-old', name: 'Web', auth: 'password' },
+    }];
+    const snapshot = {
+      servers: [
+        // New server, smaller id, same display name.
+        server({ id: 'aaa-new', name: 'Web', host: '10.0.0.2', authType: 'password', systemKeyPath: null }),
+        server({ id: 'zzz-old', name: 'Web', host: '10.0.0.1', authType: 'password', systemKeyPath: null }),
+      ],
+      keys: [],
+    };
+    const { next, report } = planSync(local, snapshot, opts);
+    expect(next.find(c => c.link?.id === 'zzz-old')?.alias).toBe('web');
+    expect(next.find(c => c.link?.id === 'aaa-new')?.alias).toBe('web-2');
+    // The existing server did not change at all; only the new one was added.
+    expect(report.updated).toEqual([]);
+    expect(report.added).toEqual(['web-2']);
+
+    // The resolved alias must keep pointing at the original host.
+    const byAlias = new Map(next.map(c => [c.alias, c.host]));
+    expect(byAlias.get('web')).toBe('10.0.0.1');
+    expect(byAlias.get('web-2')).toBe('10.0.0.2');
+  });
+
+  test('the linked alias stays reserved across repeated syncs', () => {
+    const snapshot = {
+      servers: [
+        server({ id: 'aaa-new', name: 'Web', host: '10.0.0.2', authType: 'password', systemKeyPath: null }),
+        server({ id: 'zzz-old', name: 'Web', host: '10.0.0.1', authType: 'password', systemKeyPath: null }),
+      ],
+      keys: [],
+    };
+    const first = planSync([], snapshot, opts);
+    const second = planSync(first.next, snapshot, opts);
+    expect(second.report.unchanged).toBe(2);
+    expect(second.next.map(c => [c.alias, c.host])).toEqual([
+      ['web', '10.0.0.2'],
+      ['web-2', '10.0.0.1'],
+    ]);
+    // The second sync reserved "web" for the server that already owned it.
+    expect(second.next.find(c => c.link?.id === 'aaa-new')?.alias).toBe('web');
+  });
+
+  test('a duplicate-name suffix belongs to its linked owner too', () => {
+    const local: Connection[] = [
+      {
+        id: 1, alias: 'web', user: 'root', host: '10.0.0.1',
+        link: { source: 'lazybackup', id: 'old-a', name: 'Web', auth: 'password' },
+      },
+      {
+        id: 2, alias: 'web-2', user: 'root', host: '10.0.0.2',
+        link: { source: 'lazybackup', id: 'old-b', name: 'Web', auth: 'password' },
+      },
+    ];
+    const snapshot = {
+      servers: [
+        // New server, smaller id, same display name.
+        server({ id: 'aaa-new', name: 'Web', host: '10.0.0.3', authType: 'password', systemKeyPath: null }),
+        server({ id: 'old-a', name: 'Web', host: '10.0.0.1', authType: 'password', systemKeyPath: null }),
+        server({ id: 'old-b', name: 'Web', host: '10.0.0.2', authType: 'password', systemKeyPath: null }),
+      ],
+      keys: [],
+    };
+
+    const { next, report } = planSync(local, snapshot, opts);
+    expect(next.map(c => [c.alias, c.host])).toEqual([
+      ['web', '10.0.0.1'],
+      ['web-2', '10.0.0.2'],
+      ['web-3', '10.0.0.3'],
+    ]);
+    expect(report.updated).toEqual([]);
+    expect(report.added).toEqual(['web-3']);
+
+    const second = planSync(next, snapshot, opts);
+    expect(second.report.unchanged).toBe(3);
+    expect(second.next.map(c => [c.alias, c.host])).toEqual([
+      ['web', '10.0.0.1'],
+      ['web-2', '10.0.0.2'],
+      ['web-3', '10.0.0.3'],
+    ]);
+  });
+
+  test('a real remote rename frees the old alias for a new server', () => {
+    const local: Connection[] = [{
+      id: 1, alias: 'web', user: 'root', host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 'old', name: 'Web', auth: 'password' },
+    }];
+    const snapshot = {
+      servers: [
+        server({ id: 'aaa-new', name: 'Web', host: '10.0.0.2', authType: 'password', systemKeyPath: null }),
+        server({ id: 'old', name: 'Database', host: '10.0.0.1', authType: 'password', systemKeyPath: null }),
+      ],
+      keys: [],
+    };
+
+    const { next, report } = planSync(local, snapshot, opts);
+    expect(next.map(c => [c.alias, c.host])).toEqual([
+      ['database', '10.0.0.1'],
+      ['web', '10.0.0.2'],
+    ]);
+    expect(report.updated).toEqual(['database']);
+    expect(report.added).toEqual(['web']);
+  });
+
   test('resolves vault keys by path and warns about pasted or password auth', () => {
     const keyFile = path.join(home, '.ssh', 'vault_key');
     const { next, report } = planSync([], {
@@ -236,6 +347,66 @@ describe('fetchLazybackupSnapshot', () => {
     const err = await fetchLazybackupSnapshot({ url: 'https://lb.test' }, { fetchImpl }).catch(e => e);
     expect(err.errorKind).toBe('link_unauthorized');
   });
+
+  test('rejects malformed rows by name/id instead of silently dropping them', async () => {
+    const variants: Array<[string, unknown]> = [
+      ['name: null', { id: 's1', name: null, host: '10.0.0.1', username: 'root', authType: 'key' }],
+      ['name blank', { id: 's1', name: '  ', host: '10.0.0.1', username: 'root', authType: 'key' }],
+      ['host: null', { id: 's1', name: 'Web', host: null, username: 'root', authType: 'key' }],
+      ['username missing', { id: 's1', name: 'Web', host: '10.0.0.1', authType: 'key' }],
+      ['id empty', { id: '  ', name: 'Web', host: '10.0.0.1', username: 'root', authType: 'key' }],
+      ['port zero', { id: 's1', name: 'Web', host: '10.0.0.1', username: 'root', authType: 'key', port: 0 }],
+      ['port too large', { id: 's1', name: 'Web', host: '10.0.0.1', username: 'root', authType: 'key', port: 70_000 }],
+      ['port not numeric', { id: 's1', name: 'Web', host: '10.0.0.1', username: 'root', authType: 'key', port: 'ssh' }],
+      ['not an object', null],
+    ];
+
+    for (const [label, row] of variants) {
+      const fetchImpl: FetchLike = async url =>
+        url.endsWith('/api/servers') ? jsonResponse([row]) : jsonResponse({ storedKeys: [] });
+      const err = await fetchLazybackupSnapshot({ url: 'https://lb.test' }, { fetchImpl }).catch(e => e);
+      expect(err).toBeInstanceOf(LinkFetchError);
+      expect(err.errorKind).toBe('link_bad_response');
+      expect(err.message).toContain('invalid server row at index 0');
+      if (label !== 'not an object' && label !== 'id empty') {
+        expect(err.message).toContain('id "s1"');
+      }
+    }
+  });
+
+  test('trims valid fields and accepts a numeric string port', async () => {
+    const fetchImpl: FetchLike = async url => url.endsWith('/api/servers')
+      ? jsonResponse([{ id: ' s1 ', name: ' Web ', host: ' 10.0.0.1 ', username: ' root ', authType: 'key', port: '2222' }])
+      : jsonResponse({ storedKeys: [] });
+    const snapshot = await fetchLazybackupSnapshot({ url: 'https://lb.test' }, { fetchImpl });
+    expect(snapshot.servers[0]).toMatchObject({
+      id: 's1', name: 'Web', host: '10.0.0.1', username: 'root', port: 2222,
+    });
+  });
+
+  test('a bad row aborts sync without touching the local store', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const local: Connection[] = [{
+      id: 1,
+      alias: 'web',
+      user: 'root',
+      host: '10.0.0.1',
+      lastUsed: 123,
+      remote_path: '/srv/app',
+      readonly: true,
+      link: { source: 'lazybackup', id: 's1', name: 'Web', auth: 'key' },
+    }];
+    replaceConnections(local);
+    const fetchImpl: FetchLike = async url => url.endsWith('/api/servers')
+      ? jsonResponse([{ id: 's1', name: null, host: '10.0.0.1', username: 'root', authType: 'key' }])
+      : jsonResponse({ storedKeys: [] });
+
+    const err = await syncLink({ fetchImpl, authorize: 'off' }).catch(e => e);
+    expect(err).toBeInstanceOf(LinkFetchError);
+    expect(err.errorKind).toBe('link_bad_response');
+    expect(getConnections()).toEqual(local);
+    expect(readLinkState().lastError).toContain('invalid server row');
+  });
 });
 
 describe('syncLink / autoSync', () => {
@@ -282,6 +453,309 @@ describe('syncLink / autoSync', () => {
     let calls = 0;
     await autoSync({ fetchImpl: async () => { calls++; return jsonResponse([]); } });
     expect(calls).toBe(0);
+  });
+
+  test('timeoutMs is one deadline for the whole fetch, not per request', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const calls: string[] = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push(url);
+      const delay = url.endsWith('/api/servers') ? 80 : 80;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, delay);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('aborted'));
+        }, { once: true });
+      });
+      return url.endsWith('/api/servers')
+        ? jsonResponse([server({ sshKeyId: 'k1', systemKeyPath: null })])
+        : jsonResponse({ storedKeys: [{ id: 'k1' }] });
+    };
+
+    const started = Date.now();
+    const report = await syncLink({ fetchImpl, authorize: 'off', timeoutMs: 120 });
+    const elapsed = Date.now() - started;
+
+    // Both requests were attempted, but the second only got the remaining
+    // ~40 ms instead of a fresh 120 ms (or the old 15 s default). The bound is
+    // loose on purpose: it only has to rule out the 15 s default, and a loaded
+    // CI box can stretch two 80 ms timers well past 300 ms.
+    expect(calls.map(url => new URL(url).pathname)).toEqual(['/api/servers', '/api/ssh-keys']);
+    expect(elapsed).toBeLessThan(2_000);
+    expect(report.added).toEqual(['web-prod']);
+  });
+
+  test('an expired deadline is reported as unreachable, without touching the store', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const fetchImpl: FetchLike = async (_url, init) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 500);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('aborted'));
+        }, { once: true });
+      });
+      return jsonResponse([]);
+    };
+
+    const err = await syncLink({ fetchImpl, authorize: 'off', timeoutMs: 50 }).catch(e => e);
+    expect(err).toBeInstanceOf(LinkFetchError);
+    expect(err.errorKind).toBe('link_unreachable');
+    expect(readLinkState().lastError).toBeDefined();
+  });
+});
+
+const authorizeServer = (overrides: Partial<LazybackupServer> = {}): LazybackupServer => server({
+  id: 'v1',
+  name: 'vault one',
+  systemKeyPath: null,
+  ...overrides,
+});
+
+describe('syncLink authorization budget', () => {
+  test('servers the budget never reached are skipped, not failed for 24 h', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const servers = Array.from({ length: 17 }, (_, index) => authorizeServer({
+      id: `s${index + 1}`,
+      name: `Server ${index + 1}`,
+      host: `10.0.0.${index + 1}`,
+    }));
+    let authorizeCalls = 0;
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (url.endsWith('/api/servers')) return jsonResponse(servers);
+      if (url.endsWith('/api/ssh-keys')) return jsonResponse({ storedKeys: [] });
+      if (url.includes('/authorize-key')) {
+        authorizeCalls++;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 700);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          }, { once: true });
+        });
+        return jsonResponse({ status: 'added' });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 2_000 });
+    const failures = readLinkState().authorizeFailures ?? {};
+
+    expect(authorizeCalls).toBeGreaterThan(0);
+    expect(authorizeCalls).toBeLessThan(servers.length);
+    // Servers the budget stopped before reaching are skipped, with no 24 h
+    // failure/backoff record; the last one is definitely among them.
+    expect(Object.keys(failures)).toEqual([]);
+    expect(report.authorized).not.toContain('server-9');
+    expect(report.warnings.find(warning => warning.alias === 'server-9')?.kind).toBe('inline_key');
+    expect(report.authorizationFailed).toBe(false);
+  });
+
+  test('a slow authorization cut by the budget is skipped, not backed off for 24 h', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    let authorizeCalls = 0;
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (url.endsWith('/api/servers')) return jsonResponse([authorizeServer()]);
+      if (url.endsWith('/api/ssh-keys')) return jsonResponse({ storedKeys: [] });
+      if (url.includes('/authorize-key')) {
+        authorizeCalls++;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 5_000);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          }, { once: true });
+        });
+        return jsonResponse({ status: 'added' });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const started = Date.now();
+    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 1_600 });
+    const elapsed = Date.now() - started;
+
+    expect(authorizeCalls).toBe(1);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(report.authorized).toEqual([]);
+    expect(report.authorizationFailed).toBe(false);
+    expect(readLinkState().authorizeFailures).toBeUndefined();
+  });
+
+  test('a budget too small to start a request never calls lazybackup', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    let authorizeCalls = 0;
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith('/api/servers')) return jsonResponse([authorizeServer()]);
+      if (url.endsWith('/api/ssh-keys')) return jsonResponse({ storedKeys: [] });
+      if (url.includes('/authorize-key')) {
+        authorizeCalls++;
+        return jsonResponse({ status: 'added' });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 100 });
+
+    expect(authorizeCalls).toBe(0);
+    expect(report.authorized).toEqual([]);
+    expect(report.authorizationFailed).toBe(false);
+    expect(readLinkState().authorizeFailures).toBeUndefined();
+  });
+
+  test('a local key-generation failure does not back every server off', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    // `keys` is a file, so ensureDeviceKey cannot create its directory.
+    fs.writeFileSync(path.join(tempDir, 'keys'), 'not a directory');
+    const fetchImpl: FetchLike = async url => {
+      if (url.endsWith('/api/servers')) return jsonResponse([authorizeServer()]);
+      if (url.endsWith('/api/ssh-keys')) return jsonResponse({ storedKeys: [] });
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const report = await syncLink({ fetchImpl, authorize: 'auto' });
+
+    expect(report.authorized).toEqual([]);
+    expect(report.authorizationFailed).toBe(true);
+    expect(report.warnings[0]?.kind).toBe('authorize_failed');
+    expect(report.warnings[0]?.message).toContain("Could not create this machine's sshya key");
+    expect(readLinkState().authorizeFailures).toBeUndefined();
+    expect(getConnectionByAlias('vault-one')?.key_path).toBeUndefined();
+  });
+
+  test('a local mutation during the network window is preserved', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    addConnection('mine', 'u', 'h');
+
+    let releaseFetch: () => void = () => {};
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve; });
+    let markStarted: () => void = () => {};
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+
+    const fetchImpl: FetchLike = async url => {
+      if (url.endsWith('/api/servers')) {
+        markStarted();
+        await gate;
+        return jsonResponse([server({ authType: 'password', systemKeyPath: null })]);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const running = syncLink({ fetchImpl, authorize: 'off' });
+    await started;
+
+    // While the fetch is in flight, the user removes one connection and adds
+    // another. The write phase re-reads and re-plans, so neither is lost.
+    removeConnection('mine');
+    addConnection('added-during-sync', 'u', 'h2');
+    releaseFetch();
+
+    const report = await running;
+    expect(report.added).toEqual(['web-prod']);
+    expect(getConnections().map(connection => connection.alias).sort()).toEqual(['added-during-sync', 'web-prod']);
+  });
+
+  test('a link removed during the sync writes nothing', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    addConnection('mine', 'u', 'h');
+
+    let releaseFetch: () => void = () => {};
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve; });
+    let markStarted: () => void = () => {};
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+
+    const fetchImpl: FetchLike = async url => {
+      if (url.endsWith('/api/servers')) {
+        markStarted();
+        await gate;
+        return jsonResponse([server({ authType: 'password', systemKeyPath: null })]);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const running = syncLink({ fetchImpl, authorize: 'off', lock: false });
+    await started;
+    deleteLinkConfig();
+    releaseFetch();
+
+    await expect(running).rejects.toBeInstanceOf(LinkFetchError);
+    expect(getConnections().map(connection => connection.alias)).toEqual(['mine']);
+    expect(fs.existsSync(path.join(tempDir, 'link.json'))).toBe(false);
+    expect(fs.existsSync(path.join(tempDir, 'link-state.json'))).toBe(false);
+  });
+
+  test('link revoke waits for the link lock before changing config or calling lazybackup', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const key = ensureDeviceKey();
+    replaceConnections([{
+      id: 1,
+      alias: 'web-one',
+      user: 'root',
+      host: '10.0.0.1',
+      key_path: key.path,
+      link: { source: 'lazybackup', id: 'srv1', deviceKey: key.fingerprint },
+    }]);
+
+    const calls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return jsonResponse({ ok: true, status: 'removed' });
+    }) as typeof fetch;
+
+    const originalStdout = process.stdout.write;
+    process.stdout.write = (() => true) as typeof process.stdout.write;
+    const owner = acquireSyncLockOwner();
+    let finished = false;
+    const running = linkRevokeCommand({ json: true }).then(() => { finished = true; });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(finished).toBe(false);
+      expect(readStoredLinkConfig()?.authorizeKeys).not.toBe(false);
+      expect(calls).toEqual([]);
+
+      releaseSyncLock({ pid: owner!.pid, nonce: owner!.nonce });
+      await running;
+    } finally {
+      process.stdout.write = originalStdout;
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(readStoredLinkConfig()?.authorizeKeys).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(getConnectionByAlias('web-one')?.link?.deviceKey).toBeUndefined();
+  });
+
+  test('link unset waits for a running sync lock before purging', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    replaceConnections([{
+      id: 1,
+      alias: 'web-prod',
+      user: 'root',
+      host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 'srv1' },
+    }]);
+
+    const owner = acquireSyncLockOwner();
+    expect(owner).toBeDefined();
+
+    const originalStdout = process.stdout.write;
+    process.stdout.write = (() => true) as typeof process.stdout.write;
+    let finished = false;
+    const running = linkUnsetCommand({ purge: true, json: true }).then(() => { finished = true; });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(finished).toBe(false);
+      expect(getConnections().some(connection => connection.link)).toBe(true);
+      releaseSyncLock({ pid: owner!.pid, nonce: owner!.nonce });
+      await running;
+    } finally {
+      process.stdout.write = originalStdout;
+    }
+
+    expect(getConnections()).toEqual([]);
+    expect(fs.existsSync(path.join(tempDir, 'link.json'))).toBe(false);
   });
 });
 
@@ -380,6 +854,7 @@ describe('syncLink key authorization', () => {
     expect(key).toBeDefined();
     expect(report.authorized).toEqual(['vault-one', 'vault-two']);
     expect(report.warnings).toEqual([]);
+    expect(report.authorizationFailed).toBe(false);
     expect(lb.authorizeCalls().map(call => [call.method, call.body?.publicKey])).toEqual([
       ['POST', key!.publicKey],
       ['POST', key!.publicKey],
@@ -410,13 +885,14 @@ describe('syncLink key authorization', () => {
       ['vault-two', 'authorize_failed', 'link_forbidden'],
     ]);
     expect(report.warnings[0]?.message).toContain('Allow authorizing SSH keys');
+    expect(report.authorizationFailed).toBe(true);
     expect(Object.keys(readLinkState().authorizeFailures ?? {}).sort()).toEqual(['v1', 'v2']);
     expect(getConnections().every(c => c.key_path === undefined)).toBe(true);
 
     // Auto-sync within the backoff window does not retry; an explicit sync does.
     const calls = lb.authorizeCalls().length;
     const state = readLinkState();
-    fs.writeFileSync(path.join(tempDir, 'link-state.json'), JSON.stringify({ ...state, lastSyncAt: 0 }));
+    fs.writeFileSync(path.join(tempDir, 'link-state.json'), JSON.stringify({ ...state, lastSyncAt: 0, lastAttemptAt: 0 }));
     expect(await autoSync({ fetchImpl: lb.fetchImpl })).toBeDefined();
     expect(lb.authorizeCalls().length).toBe(calls);
     await syncLink({ fetchImpl: lb.fetchImpl });

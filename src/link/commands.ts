@@ -1,8 +1,9 @@
 import chalk from '../lib/color';
-import { getConnections, replaceConnections } from '../database';
+import { getConnections, readConnectionsUncached, replaceConnections, withStoreLock } from '../database';
 import { jsonEnabled, printJson } from '../output';
 import {
   DEFAULT_TTL_SECONDS,
+  clearLinkState,
   deleteLinkConfig,
   getLinkConfigPath,
   loadLinkConfig,
@@ -13,18 +14,12 @@ import {
   type LinkConfig,
 } from './config';
 import fs from 'fs';
-import { expandHomePath } from '../database';
+import { expandHomePath } from '../dbPath';
+import { isStoreError } from '../storeError';
+import { acquireSyncLockWait, releaseSyncLock } from './background';
 import { getDeviceKeyPath, readDeviceKey } from './deviceKey';
 import { fetchLazybackupSnapshot, LinkFetchError, updateAuthorizedKey, type LazybackupSshKey } from './lazybackup';
-import { autoSync, autoSyncDue, syncLink, type SyncReport } from './sync';
-import {
-  acquireSyncLock,
-  backgroundSyncEnabled,
-  isSyncLockFresh,
-  planCliAutoSync,
-  releaseSyncLock,
-  spawnBackgroundSync,
-} from './background';
+import { syncLink, type SyncReport } from './sync';
 
 const readStdin = async (): Promise<string> => {
   const chunks: Buffer[] = [];
@@ -36,8 +31,16 @@ const readStdin = async (): Promise<string> => {
 
 const failLink = (json: boolean, err: unknown): void => {
   const message = err instanceof Error ? err.message : String(err);
-  const errorKind = err instanceof LinkFetchError ? err.errorKind : 'link_error';
-  const hint = err instanceof LinkFetchError ? err.hint : undefined;
+  const errorKind = err instanceof LinkFetchError
+    ? err.errorKind
+    : isStoreError(err)
+      ? err.errorKind
+      : 'link_error';
+  const hint = err instanceof LinkFetchError
+    ? err.hint
+    : isStoreError(err)
+      ? err.hint
+      : undefined;
   if (json) {
     printJson({ ok: false, errorKind, error: message, ...(hint ? { hint } : {}) });
   } else {
@@ -47,6 +50,37 @@ const failLink = (json: boolean, err: unknown): void => {
     }
   }
   process.exitCode = 1;
+};
+
+const LINK_LOCK_WAIT_MS = 15_000;
+
+/** Same target and credential: a config changed while fetching must win. */
+const sameLinkTarget = (current: LinkConfig | undefined, expected: LinkConfig): boolean =>
+  Boolean(
+    current
+    && current.url === expected.url
+    && (current.token ?? '') === (expected.token ?? ''),
+  );
+
+/**
+ * Run a link command under `link-sync.lock`. A detached `__sync` child that
+ * started earlier finishes first; only then may the command change the config
+ * or call lazybackup, so `link revoke` cannot race an in-flight authorization.
+ */
+const withLinkLock = async <T>(json: boolean, fn: () => Promise<T> | T): Promise<T | undefined> => {
+  const lock = await acquireSyncLockWait({ timeoutMs: LINK_LOCK_WAIT_MS });
+  if (!lock) {
+    failLink(json, new Error('Another lazybackup sync is still running; try again in a moment.'));
+    return undefined;
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    failLink(json, err);
+    return undefined;
+  } finally {
+    releaseSyncLock({ pid: lock.pid, nonce: lock.nonce });
+  }
 };
 
 const printReport = (report: SyncReport): void => {
@@ -98,7 +132,13 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
 
   let token = options.token;
   if (options.tokenStdin) {
-    token = await readStdin();
+    const stdinToken = await readStdin();
+    // An empty pipe (typo, `pass` cancelled) must never erase the stored token.
+    if (!stdinToken) {
+      failLink(json, new Error('--token-stdin received no token on stdin; the stored token was left unchanged.'));
+      return;
+    }
+    token = stdinToken;
   }
 
   let ttlSeconds = previous?.ttlSeconds;
@@ -129,43 +169,47 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
     failLink(json, new Error('--cf-client-id and --cf-client-secret must be set together.'));
     return;
   }
-  saveLinkConfig(config);
-
-  if (options.sync === false) {
-    if (json) {
-      printJson({ ok: true, url: config.url, configPath: getLinkConfigPath() });
-    } else {
-      console.log(chalk.green(`Linked to ${config.url}`) + chalk.grey(` (${getLinkConfigPath()})`));
+  await withLinkLock(json, async () => {
+    // Save inside the lock: a background child that started earlier has
+    // finished, so it cannot write a plan computed against the old config.
+    saveLinkConfig(config);
+    // A different lazybackup instance has its own server ids; keeping the old
+    // state (including authorizeFailures) would be misleading. This also covers
+    // `--no-sync`, which would otherwise leave a stale state file behind.
+    const sameUrl = Boolean(previous) && previous!.url.replace(/\/+$/, '') === targetUrl;
+    if (!sameUrl) {
+      clearLinkState();
     }
-    return;
-  }
 
-  try {
-    const report = await syncLink();
+    if (options.sync === false) {
+      if (json) {
+        printJson({ ok: true, url: config.url, configPath: getLinkConfigPath() });
+      } else {
+        console.log(chalk.green(`Linked to ${config.url}`) + chalk.grey(` (${getLinkConfigPath()})`));
+      }
+      return;
+    }
+
+    const report = await syncLink({ lock: false });
     if (json) {
       printJson({ ...report, configPath: getLinkConfigPath() });
     } else {
       console.log(chalk.green(`Linked to ${config.url}`) + chalk.grey(` (${getLinkConfigPath()})`));
       printReport(report);
     }
-  } catch (err) {
-    // Keep the config: the user can fix the network/token and run `sshya sync`.
-    failLink(json, err);
-  }
+  });
 }
 
 export async function syncCommand(options: { json?: boolean } = {}): Promise<void> {
   const json = jsonEnabled(options.json);
-  try {
-    const report = await syncLink();
+  await withLinkLock(json, async () => {
+    const report = await syncLink({ lock: false });
     if (json) {
       printJson(report);
     } else {
       printReport(report);
     }
-  } catch (err) {
-    failLink(json, err);
-  }
+  });
 }
 
 export async function linkShowCommand(options: { json?: boolean } = {}): Promise<void> {
@@ -234,86 +278,218 @@ export async function linkShowCommand(options: { json?: boolean } = {}): Promise
   }
 }
 
+const REVOKE_CONCURRENCY = 4;
+const REVOKE_BUDGET_MS = 30_000;
+const REVOKE_REQUEST_TIMEOUT_MS = 10_000;
+
+export interface LinkRevokeOptions {
+  json?: boolean;
+  /** Test/advanced hooks: cap the whole network phase. */
+  budgetMs?: number;
+  requestTimeoutMs?: number;
+  concurrency?: number;
+}
+
 /**
  * Remove this machine's key from every linked server lazybackup installed it
  * on, and turn authorizing off so the next sync does not put it back.
+ *
+ * Revocations run four at a time under one global deadline: a long list must
+ * not hold `link-sync.lock` for minutes (45 s per server, sequentially). Hosts
+ * the budget never reached are reported as `skipped`, not failed, and a retry
+ * picks them up.
+ *
+ * Servers that recorded a *different* fingerprint (a rotated key, or a key
+ * whose private half is gone) cannot be revoked from here: the old public key
+ * is not derivable. They are reported as `unrevoked` with `ok: false` instead
+ * of a false success.
  */
-export async function linkRevokeCommand(options: { json?: boolean } = {}): Promise<void> {
+export async function linkRevokeCommand(options: LinkRevokeOptions = {}): Promise<void> {
   const json = jsonEnabled(options.json);
-  const config = loadLinkConfig();
-  const stored = readStoredLinkConfig();
-  if (!config || !stored) {
+  // Fast precheck; the authoritative read happens under the link lock. Reading
+  // the stored config only after taking the lock means a concurrent
+  // `link set B` can never be reverted by a stale snapshot from `link set A`.
+  if (!loadLinkConfig()) {
     failLink(json, new Error('No lazybackup link configured. Run `sshya link set <url> --token <token>` first.'));
     return;
   }
-  saveLinkConfig({ ...stored, authorizeKeys: false });
+  await withLinkLock(json, async () => {
+    const config = loadLinkConfig();
+    if (!config) {
+      throw new Error('The lazybackup link was removed before revoking; nothing was changed.');
+    }
+    // Env-only links have no file yet; persist the opt-out (and the URL) so the
+    // next sync does not authorize the key again.
+    const stored = readStoredLinkConfig() ?? { url: config.url };
 
-  const deviceKey = readDeviceKey();
-  const connections = getConnections();
-  const targets = deviceKey ? connections.filter(c => c.link?.deviceKey === deviceKey.fingerprint) : [];
-  const revoked: string[] = [];
-  const failed: Array<{ alias: string; error: string; errorKind?: string }> = [];
-  for (const connection of targets) {
-    try {
-      await updateAuthorizedKey(config, connection.link!.id, deviceKey!.publicKey, 'revoke');
-      revoked.push(connection.alias);
-      const { deviceKey: _fingerprint, ...rest } = connection.link!;
-      connection.link = rest;
-      if (!rest.localKey && connection.key_path === deviceKey!.path) {
-        connection.key_path = undefined;
+    const deviceKey = readDeviceKey();
+    // Re-read after taking the link lock: the background child may have just
+    // finished and recorded a deviceKey on connections we must now revoke.
+    const connections = readConnectionsUncached();
+    const targets = deviceKey ? connections.filter(connection => connection.link?.deviceKey === deviceKey.fingerprint) : [];
+    const unrevoked = connections
+      .filter(connection => connection.link?.deviceKey && connection.link.deviceKey !== deviceKey?.fingerprint)
+      .map(connection => ({ alias: connection.alias, deviceKey: connection.link!.deviceKey! }));
+    const revoked: string[] = [];
+    const revokedIds = new Set<string>();
+    const failed: Array<{ alias: string; error: string; errorKind?: string }> = [];
+    const skipped: string[] = [];
+
+    const budgetMs = Math.max(0, options.budgetMs ?? REVOKE_BUDGET_MS);
+    const requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? REVOKE_REQUEST_TIMEOUT_MS);
+    const concurrency = Math.max(1, Math.min(REVOKE_CONCURRENCY, options.concurrency ?? REVOKE_CONCURRENCY));
+    const deadline = Date.now() + budgetMs;
+    const queue = [...targets];
+    const worker = async () => {
+      for (let connection = queue.shift(); connection; connection = queue.shift()) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          skipped.push(connection.alias);
+          continue;
+        }
+        try {
+          await updateAuthorizedKey(config, connection.link!.id, deviceKey!.publicKey, 'revoke', {
+            // Bound one request by what is left of the global budget.
+            timeoutMs: Math.min(remaining, requestTimeoutMs),
+          });
+          revoked.push(connection.alias);
+          revokedIds.add(connection.link!.id);
+        } catch (err) {
+          failed.push({
+            alias: connection.alias,
+            error: err instanceof Error ? err.message : String(err),
+            ...(err instanceof LinkFetchError ? { errorKind: err.errorKind } : {}),
+          });
+        }
       }
-    } catch (err) {
-      failed.push({
-        alias: connection.alias,
-        error: err instanceof Error ? err.message : String(err),
-        ...(err instanceof LinkFetchError ? { errorKind: err.errorKind } : {}),
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+
+    // Apply only successful revocations to a fresh store (another local process
+    // may have added connections while the network calls were running).
+    if (deviceKey && revokedIds.size > 0) {
+      withStoreLock(() => {
+        let changed = false;
+        const next = readConnectionsUncached().map(connection => {
+          if (!connection.link || connection.link.deviceKey !== deviceKey.fingerprint || !revokedIds.has(connection.link.id)) {
+            return connection;
+          }
+          const { deviceKey: _fingerprint, ...rest } = connection.link;
+          const updated = { ...connection, link: rest };
+          if (!rest.localKey && connection.key_path === deviceKey.path) {
+            updated.key_path = undefined;
+          }
+          changed = true;
+          return updated;
+        });
+        if (changed) {
+          replaceConnections(next);
+        }
       });
     }
-  }
-  if (revoked.length > 0) {
-    replaceConnections(connections);
-  }
-  if (failed.length > 0) {
-    process.exitCode = 1;
-  }
-  if (json) {
-    printJson({ ok: failed.length === 0, authorizeKeys: false, revoked, failed });
-    return;
-  }
-  if (targets.length === 0) {
-    console.log('No linked server has this machine\'s sshya key.');
-  }
-  for (const alias of revoked) console.log(chalk.green(`  - ${alias}: key removed`));
-  for (const item of failed) console.log(chalk.red(`  ! ${item.alias}: ${item.error}`));
-  console.log(chalk.grey('Authorizing is now off; turn it back on with `sshya link set --authorize`.'));
+
+    // Persist the opt-out only after the store write succeeded: if that write
+    // throws, `link.json` still says authorizing is on and a retry is clean.
+    const currentStored = readStoredLinkConfig() ?? stored;
+    saveLinkConfig({ ...currentStored, authorizeKeys: false });
+    // The env override wins over the file, so report the effective value.
+    const authorizeKeysEffective = loadLinkConfig()?.authorizeKeys !== false;
+
+    const ok = failed.length === 0 && unrevoked.length === 0 && skipped.length === 0;
+    const hints: string[] = [];
+    if (unrevoked.length > 0) {
+      hints.push('Some servers still have an older sshya key that this machine no longer holds; remove it by hand in lazybackup (server → authorized_keys).');
+    }
+    if (skipped.length > 0) {
+      hints.push('Some servers were not reached before the revoke deadline; run `sshya link revoke` again to retry them.');
+    }
+    const hint = hints.length > 0 ? hints.join(' ') : undefined;
+    if (!ok) {
+      process.exitCode = 1;
+    }
+    if (json) {
+      printJson({
+        ok,
+        authorizeKeys: false,
+        authorizeKeysEffective,
+        revoked,
+        skipped,
+        failed,
+        unrevoked,
+        ...(hint ? { hint } : {}),
+      });
+      return;
+    }
+    if (targets.length === 0 && unrevoked.length === 0) {
+      console.log('No linked server has this machine\'s sshya key.');
+    }
+    for (const alias of revoked) console.log(chalk.green(`  - ${alias}: key removed`));
+    for (const alias of skipped) console.log(chalk.yellow(`  · ${alias}: not reached before the deadline`));
+    for (const item of failed) console.log(chalk.red(`  ! ${item.alias}: ${item.error}`));
+    for (const item of unrevoked) {
+      console.log(chalk.yellow(`  ! ${item.alias}: recorded key ${item.deviceKey} is not this machine's current key`));
+    }
+    if (hint) {
+      console.log(chalk.grey(hint));
+    }
+    if (authorizeKeysEffective) {
+      console.log(chalk.yellow('Authorizing is off in link.json, but SSHYA_LINK_AUTHORIZE re-enables it for this environment.'));
+    } else {
+      console.log(chalk.grey('Authorizing is now off; turn it back on with `sshya link set --authorize`.'));
+    }
+  });
 }
 
 export async function linkUnsetCommand(options: { purge?: boolean; json?: boolean } = {}): Promise<void> {
   const json = jsonEnabled(options.json);
-  const removedConfig = deleteLinkConfig();
-  const connections = getConnections();
-  const linked = connections.filter(connection => connection.link).map(connection => connection.alias);
-  const next = options.purge
-    ? connections.filter(connection => !connection.link)
-    : connections.map(connection => {
-        const { link: _link, ...rest } = connection;
-        return rest;
+  // Only the URL is required for a link; the token can stay in the environment
+  // (or be unnecessary for an open instance).
+  const envConfigured = Boolean(process.env.SSHYA_LINK_URL?.trim());
+  await withLinkLock(json, () => {
+    // Remove the config only after the store write succeeds: if the store is
+    // locked or corrupt, `link.json` must still be there so a retry can detach
+    // the linked entries instead of leaving them orphaned (and unmanageable).
+    let linked: string[] = [];
+    withStoreLock(() => {
+      const connections = readConnectionsUncached();
+      linked = connections.filter(connection => connection.link).map(connection => connection.alias);
+      const next = options.purge
+        ? connections.filter(connection => !connection.link)
+        : connections.map(connection => {
+            const { link: _link, ...rest } = connection;
+            return rest;
+          });
+      if (linked.length > 0) {
+        replaceConnections(next);
+      }
+    });
+    const removedConfig = deleteLinkConfig();
+    // An env-only link has no file to remove; even with a stored link deleted,
+    // the server list comes back on the next sync unless the environment is
+    // cleared too.
+    const envRemains = envConfigured;
+    if (json) {
+      printJson({
+        ok: true,
+        unlinked: removedConfig,
+        ...(envRemains ? { linkedFromEnv: true, hint: 'SSHYA_LINK_URL/SSHYA_LINK_TOKEN still configure a link.' } : {}),
+        [options.purge ? 'removed' : 'detached']: linked,
       });
-  if (linked.length > 0) {
-    replaceConnections(next);
-  }
-  if (json) {
-    printJson({ ok: true, unlinked: removedConfig, [options.purge ? 'removed' : 'detached']: linked });
-    return;
-  }
-  console.log(chalk.green(removedConfig ? 'Link removed.' : 'No link was configured.'));
-  if (linked.length > 0) {
-    console.log(
-      options.purge
-        ? chalk.grey(`Removed ${linked.length} linked connection(s).`)
-        : chalk.grey(`Kept ${linked.length} connection(s) as local, unmanaged entries.`),
-    );
-  }
+      return;
+    }
+    if (envRemains) {
+      console.log(chalk.yellow('SSHYA_LINK_URL is still set, so the link stays active from the environment.'));
+    } else {
+      console.log(chalk.green(removedConfig ? 'Link removed.' : 'No link was configured.'));
+    }
+    if (linked.length > 0) {
+      console.log(
+        options.purge
+          ? chalk.grey(`Removed ${linked.length} linked connection(s).`)
+          : chalk.grey(`Kept ${linked.length} connection(s) as local, unmanaged entries.`),
+      );
+    }
+  });
 }
 
 /** Match a stored key by id, exact name, or unique id/name prefix (case-insensitive). */
@@ -339,11 +515,12 @@ export interface LinkKeyOptions {
 export async function linkKeyCommand(query: string | undefined, keyPath: string | undefined, options: LinkKeyOptions = {}): Promise<void> {
   const json = jsonEnabled(options.json);
   const config = loadLinkConfig();
-  const stored = readStoredLinkConfig();
-  if (!config || !stored) {
+  if (!config) {
     failLink(json, new Error('No lazybackup link configured. Run `sshya link set <url> --token <token>` first.'));
     return;
   }
+  // Env-only links have no file yet; mappings still need somewhere to live.
+  const stored = readStoredLinkConfig() ?? { url: config.url };
 
   let snapshot;
   try {
@@ -392,9 +569,8 @@ export async function linkKeyCommand(query: string | undefined, keyPath: string 
     return;
   }
 
-  if (options.unset) {
-    delete mappings[match.id];
-  } else {
+  let mappedPath: string | undefined;
+  if (!options.unset) {
     if (!keyPath) {
       failLink(json, new Error('A local key path is required (or pass --unset).'));
       return;
@@ -404,81 +580,41 @@ export async function linkKeyCommand(query: string | undefined, keyPath: string 
       failLink(json, new Error(`Key file not found: ${resolved}`));
       return;
     }
-    mappings[match.id] = resolved;
+    mappedPath = resolved;
   }
-  saveLinkConfig({ ...stored, vaultKeys: Object.keys(mappings).length > 0 ? mappings : undefined });
-
-  try {
-    const report = await syncLink();
+  await withLinkLock(json, async () => {
+    // The fetch ran before taking the lock (it can be slow). Re-read the
+    // effective and stored config now: if `link set` pointed at another
+    // instance while we were online, saving the snapshot we started from would
+    // revert the new URL/token. Merge into the *fresh* stored config instead,
+    // preserving mappings another `link key` added meanwhile.
+    const currentConfig = loadLinkConfig();
+    if (!sameLinkTarget(currentConfig, config)) {
+      throw new Error(
+        'The lazybackup link changed while keys were being fetched; nothing was saved. Run `sshya link key` again.',
+      );
+    }
+    const currentStored = readStoredLinkConfig() ?? { url: currentConfig!.url };
+    const vaultKeys = { ...(currentStored.vaultKeys ?? {}) };
+    if (mappedPath === undefined) {
+      delete vaultKeys[match.id];
+    } else {
+      vaultKeys[match.id] = mappedPath;
+    }
+    saveLinkConfig({
+      ...currentStored,
+      vaultKeys: Object.keys(vaultKeys).length > 0 ? vaultKeys : undefined,
+    });
+    const report = await syncLink({ lock: false });
     if (json) {
-      printJson({ ...report, key: { id: match.id, name: match.name, localPath: mappings[match.id] ?? null, servers: usage(match.id) } });
+      printJson({ ...report, key: { id: match.id, name: match.name, localPath: mappedPath ?? null, servers: usage(match.id) } });
     } else {
       console.log(chalk.green(
         options.unset
           ? `Unmapped "${match.name ?? match.id}".`
-          : `Mapped "${match.name ?? match.id}" → ${mappings[match.id]} (${usage(match.id).length} server(s)).`,
+          : `Mapped "${match.name ?? match.id}" → ${mappedPath} (${usage(match.id).length} server(s)).`,
       ));
       printReport(report);
     }
-  } catch (err) {
-    failLink(json, err);
-  }
-}
-
-export interface AutoSyncForCliOptions {
-  /**
-   * CLI entry to run as the detached `__sync` child. Required for background
-   * sync; without it the CLI keeps the old blocking refresh.
-   */
-  entryPath?: string;
-}
-
-/**
- * preAction hook: refresh linked connections.
- *
- * Once the store has synced at least once, a due refresh runs in a detached
- * child so commands read the cached store immediately. A first run (no
- * `lastSyncAt` yet) still waits up to 3 s, so it is not unexpectedly empty.
- * `SSHYA_LINK_BACKGROUND=0` restores the blocking behavior.
- */
-export const autoSyncForCli = async (json: boolean, options: AutoSyncForCliOptions = {}): Promise<void> => {
-  const gate = autoSyncDue();
-  const plan = planCliAutoSync({
-    due: gate.due,
-    hasSynced: Boolean(gate.state.lastSyncAt),
-    backgroundEnabled: backgroundSyncEnabled(),
-    lockFresh: gate.due && isSyncLockFresh(),
   });
-  if (plan.action === 'skip') {
-    return;
-  }
-  if (plan.action === 'background' && options.entryPath && spawnBackgroundSync(options.entryPath)) {
-    return;
-  }
-  await autoSync({
-    onError: err => {
-      if (!json && process.stderr.isTTY) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(chalk.grey(`sshya: lazybackup sync skipped (${message}); using cached connections.`));
-      }
-    },
-  });
-};
-
-/**
- * Hidden `__sync` command run by the detached CLI child: one gated refresh,
- * serialized by `link-sync.lock`. `autoSync()` never throws, and the lock is
- * always released so a failed run cannot block the next one.
- */
-export const backgroundSyncCommand = async (): Promise<void> => {
-  if (!acquireSyncLock()) {
-    return;
-  }
-  try {
-    await autoSync();
-  } catch {
-    // autoSync already swallows errors; never print from the background child.
-  } finally {
-    releaseSyncLock({ pid: process.pid });
-  }
-};
+}

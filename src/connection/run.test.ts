@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -59,6 +59,26 @@ const runCli = (args: string[], input?: string, env: Record<string, string> = {}
     input,
     encoding: 'utf8',
   });
+};
+
+const waitFor = async (predicate: () => boolean, timeoutMs: number): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error('Timed out waiting for condition');
+};
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 beforeAll(() => {
@@ -231,6 +251,31 @@ describe('executeSshCommand', () => {
 
     expect(result.ok).toBe(true);
     expect(result.stdout).toBe('');
+  });
+
+  test('settles promptly when a surviving child keeps stdout/stderr open after exit', async () => {
+    // Mirrors ControlMaster=auto: the client dies, but a background process it
+    // forked (the master) inherited its pipes and keeps them open. `close`
+    // never arrives, so waiting for it used to add the SIGKILL grace + settle.
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'master-pipes.sh',
+      [
+        "trap '' TERM",
+        '( sleep 3 ) &',
+        'trap - TERM',
+        'exec sleep 60',
+      ].join('\n'),
+    );
+
+    const startedAt = Date.now();
+    const result = await executeSshCommand(connection, 'sleep 60', {
+      reuse: false,
+      timeoutMs: 500,
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.errorKind).toBe('timeout');
+    expect(Date.now() - startedAt).toBeLessThan(1500);
   });
 
   test('times out even while the stdin stream stays open', async () => {
@@ -474,4 +519,95 @@ describe('run CLI for agents', () => {
     expect(result.stderr).toContain('--timeout');
     expect(result.stdout).toBe('');
   });
+
+  test('exits 124 promptly when a surviving holder keeps the client pipes open', () => {
+    const ssh = writeScript(
+      'cli-master-pipes.sh',
+      [
+        "trap '' TERM",
+        '( sleep 3 ) &',
+        'trap - TERM',
+        'exec sleep 60',
+      ].join('\n'),
+    );
+
+    const startedAt = Date.now();
+    const result = runCli(
+      ['run', 'prod-api', '--json', '--no-reuse', '--timeout', '0.5', '--', 'sleep 60'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(124);
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+    const payload = JSON.parse(result.stdout) as { timedOut: boolean; errorKind?: string };
+    expect(payload.timedOut).toBe(true);
+    expect(payload.errorKind).toBe('timeout');
+  });
+});
+
+describe('signal forwarding', () => {
+  test('relays SIGINT from the CLI to the detached ssh client', async () => {
+    const pidFile = path.join(tempDir, 'signal-ssh.pid');
+    const marker = path.join(tempDir, 'signal-marker');
+    fs.rmSync(marker, { force: true });
+
+    const ssh = writeScript(
+      'signal.sh',
+      [
+        `trap 'echo INT >> "${marker}"; exit 130' INT`,
+        `trap 'echo TERM >> "${marker}"; exit 143' TERM`,
+        `echo $$ > "${pidFile}"`,
+        'sleep 30',
+      ].join('\n'),
+    );
+
+    const cli = spawn(
+      process.execPath,
+      [path.resolve(repoRoot, 'index.ts'), 'run', 'prod-api', '--no-reuse', '--', 'sleep 30'],
+      {
+        cwd: repoRoot,
+        env: cliEnv({ SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      },
+    );
+    cli.stdout?.resume();
+    cli.stderr?.resume();
+
+    let sshPid: number | undefined;
+    try {
+      await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim() !== '', 5000);
+      sshPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      expect(Number.isInteger(sshPid)).toBe(true);
+
+      // A terminal sends Ctrl+C to the CLI's process group; ssh lives in its
+      // own group because of `detached`, so it only dies if sshya relays it.
+      process.kill(-cli.pid!, 'SIGINT');
+
+      const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        resolve => cli.once('exit', (code, signal) => resolve({ code, signal })),
+      );
+      expect(outcome.signal === 'SIGINT' || outcome.code === 130).toBe(true);
+
+      await waitFor(() => fs.existsSync(marker), 2000);
+      expect(fs.readFileSync(marker, 'utf8').trim()).toBe('INT');
+      await waitFor(() => !isAlive(sshPid!), 2000);
+    } finally {
+      if (sshPid !== undefined) {
+        try {
+          process.kill(sshPid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+      if (cli.exitCode === null && cli.signalCode === null) {
+        try {
+          process.kill(-cli.pid!, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 10_000);
 });

@@ -99,8 +99,9 @@ Notes for scripting:
 | `SSHYA_MAX_OUTPUT` | `16384` | Default CLI/JSON per-stream capture cap (supports `64k`); MCP caps are separate |
 | `SSHYA_HOST_KEY_CHECKING` | ssh default | `strict`, `accept-new`, or `ask` |
 | `SSHYA_SSH_BIN` / `SSHYA_SCP_BIN` | `ssh` / `scp` | Alternate binaries |
-| `SSHYA_MCP_ALLOW` | unset | Alias allowlist for `sshya mcp` (comma-separated, supports `*`/`?` globs) |
+| `SSHYA_MCP_ALLOW` | unset | Alias allowlist for `sshya mcp` (comma-separated, supports `*`/`?` globs; an empty value denies every alias) |
 | `SSHYA_MCP_READ_ONLY` | unset | `1` removes MCP tools that mutate the store or write files |
+| `SSHYA_MCP_LOCK_STORE` | unset | `1` removes add/update/remove/import but keeps remote execution and file writes |
 | `SSHYA_MCP_FEEDBACK` | unset | `1` enables the opt-in `report_issue` tool (see [Agent feedback](#agent-feedback-opt-in)) |
 | `SSHYA_MCP_LARGE_RESPONSE` | `16384` | With feedback on, replies at least this many bytes get a size note |
 | `SSHYA_LINK_URL` / `SSHYA_LINK_TOKEN` | unset | Override the lazybackup link URL/token from `link.json` |
@@ -171,9 +172,9 @@ Tools: `list_connections`, `get_connection`, `add_connection`,
 recipes, and the active policy).
 
 Output defaults to 8 KiB stdout + 4 KiB stderr in `headtail` mode;
-`maxOutputBytes` raises the stdout cap, and `truncate: "head" | "tail" |
-"headtail"` chooses which part survives (`tail: true` is still accepted as a
-deprecated alias). Narrow large logs with `grep`,
+`maxOutputBytes` raises the stdout cap (up to 1 MiB; the CLI's deprecated
+`--tail` alias is not exposed over MCP), and `truncate: "head" | "tail" |
+"headtail"` chooses which part survives. Narrow large logs with `grep`,
 `sed -n`, or `tail -n` instead of raising the cap.
 
 MCP responses are compact and minified by default: they keep `ok`, `exitCode`,
@@ -188,10 +189,13 @@ counts, truncation flags).
 (`user@host[:port]`), and non-empty `keyPath`/`remotePath`/`readonly`, sorted by
 most recently used. Use `get_connection` or `print_ssh_command` when you need
 ssh args or the copy-pasteable command. `run_on_many` fans one command out to up
-to 50 aliases with bounded concurrency and always reports
-`{total, succeeded, failed}`; `only: "failures"` and `match` (a regex that keeps
-only matching stdout lines) trim fleet replies, and `stdin`, `tty`, and `reuse`
-work like `run_command`.
+to 50 unique aliases with bounded concurrency (default 8) and always reports
+`{total, succeeded, failed}` plus `requested`/`duplicates` when the input
+repeated an alias; `only: "failures"` and `match` (a regex that keeps only
+matching stdout lines) trim fleet replies, and `stdin`, `tty`, and `reuse` work
+like `run_command`. Failed hosts are never hidden by filters, and a truncated
+stdout with no match is marked `matchMayHaveMissed`. Its aggregate stdout budget
+is 2 MiB, split across the requested hosts.
 
 `read_remote_file` returns a numbered line range plus the file's total line
 count in one round trip, so agents do not have to `cat` a large file.
@@ -235,20 +239,31 @@ SSHYA_MCP_ALLOW='web,stg-*' SSHYA_MCP_READ_ONLY=1 sshya mcp
   comma-separated and support simple `*` and `?` globs. Tools that target another
   alias fail with `errorKind: "alias_not_allowed"`; `list_connections` and
   `sshya://connections` only return allowed aliases, and `add_connection` /
-  `import_connections` can only create allowed aliases.
+  `import_connections` can only create allowed aliases. Presence matters: an
+  empty value (`--aliases ""`, `SSHYA_MCP_ALLOW=""`) denies every alias instead
+  of exposing them all. This is an alias allowlist, not a host allowlist:
+  without `--lock-store`, an allowed alias can be repointed to another host.
 - `--read-only` / `SSHYA_MCP_READ_ONLY=1` does not register `add_connection`,
   `update_connection`, `remove_connection`, `import_connections`,
   `write_remote_file`, or `replace_in_remote_file`, and restricts `copy_file` to
   `direction: "download"`. `read_remote_file`, `grep_remote`, and `stat_remote`
   remain available.
+- `--lock-store` / `SSHYA_MCP_LOCK_STORE=1` only removes `add_connection`,
+  `update_connection`, `remove_connection`, and `import_connections`. Remote
+  execution and all file writes stay available, so an agent can still deploy
+  while the connection store stays fixed.
 - `copy`/`copy_file` refuse a local path that scp would reinterpret as a remote
   target (`host:path`) or that starts with `-`, so a read-only download cannot
   be turned into an upload to another host.
 - A connection can be marked `readonly: true` to refuse `replace_in_remote_file`,
   `write_remote_file`, and `copy_file` uploads for that alias
   (`errorKind: "connection_readonly"`). `add_connection`, `update_connection`,
-  and `import_connections` accept the flag, and `update_connection` with
-  `readonly: false` clears it.
+  and `import_connections` accept the flag. From MCP the flag is sticky:
+  clearing it, overwriting it with `false`, or removing the connection is
+  refused; use the CLI (`sshya update` / `sshya remove`).
+- `acceptNewHostKey` is a tri-state: `true` accepts new keys, `false` forces
+  `StrictHostKeyChecking=yes`, and omitting it honors `SSHYA_HOST_KEY_CHECKING`
+  (falling back to first-contact trust).
 
 Read-only mode guards the sshya store against MCP mutations and the remote host
 against uploads. It does **not** sandbox anything: `run_command` and
@@ -406,11 +421,15 @@ sshya link unset    # stop syncing; linked entries become local (--purge deletes
 ```
 
 Auto-sync is TTL-gated (`SSHYA_LINK_TTL`, 300 seconds by default). The first
-sync before a command waits up to 3 seconds so the list is not empty; after
-that, a due refresh runs in a detached child and commands read the cached store
-immediately (`SSHYA_LINK_BACKGROUND=0` restores the blocking behavior). If an
-alias is missing while a link is configured, sshya makes one extra foreground
-refresh (3-second timeout, no key authorization) and retries the lookup.
+sync before a command has a 3-second budget for fetching the server list so it
+is not empty; key authorization then has its own budget (up to 10 seconds), so
+the very first refresh can take ~13 seconds. After that, a due refresh runs in
+a detached child and commands read the cached store immediately
+(`SSHYA_LINK_BACKGROUND=0` restores the blocking behavior). If an alias is
+missing while a link is configured and the cached store is older than the TTL,
+sshya makes one extra foreground refresh (3-second deadline, no key
+authorization) and retries the lookup; `SSHYA_LINK_TTL=0` disables this too,
+and a 30-second backoff keeps repeated typos local.
 
 How it maps:
 
@@ -435,7 +454,8 @@ How it maps:
   target with the same alias is reported as a conflict and left untouched.
 - Servers deleted in lazybackup are removed locally on the next sync. Purely
   local connections are never touched.
-- Config lives next to the store in `link.json` (mode 0600).
+- Config lives next to the store in `link.json`, and sync history in
+  `link-state.json` (both written atomically, mode 0600).
 
 ### Troubleshooting
 

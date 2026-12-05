@@ -41,7 +41,8 @@ export const buildRemoteCommand = ({
 }: RemoteCommandOptions): string | undefined => {
     const commands: string[] = [];
     if (typeof remotePath === 'string' && remotePath.trim().length > 0) {
-        commands.push(`cd ${quoteRemotePath(remotePath.trim())}`);
+        // `--` keeps a path that starts with `-` from being parsed as a cd option.
+        commands.push(`cd -- ${quoteRemotePath(remotePath.trim())}`);
     }
     if (postCommand && postCommand.trim().length > 0) {
         commands.push(postCommand.trim());

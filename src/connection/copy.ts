@@ -1,10 +1,11 @@
 import chalk from '../lib/color';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { expandHomePath, getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
 import { ByteCapture, defaultMaxOutputBytes } from '../helpers/capture';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
+import { installSignalForwarding } from '../helpers/signals';
 import { buildSshOptionArgs, type HostKeyChecking } from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
 import { jsonEnabled, printJson } from '../output';
@@ -14,7 +15,7 @@ export interface CopyOptions {
     recursive?: boolean;
     preserve?: boolean;
     json?: boolean;
-    /** Abort the transfer after this many milliseconds. */
+    /** Abort the transfer after this many milliseconds. 0 disables the default. */
     timeoutMs?: number;
     /** Fail instead of prompting for a password. Defaults to true. */
     batchMode?: boolean;
@@ -22,6 +23,11 @@ export interface CopyOptions {
     reuse?: boolean;
     /** First-contact host key policy. */
     hostKeyChecking?: HostKeyChecking;
+    /**
+     * Forward SIGINT/SIGTERM/SIGHUP to the scp process group while it runs.
+     * CLI-only: the MCP server must never install these handlers.
+     */
+    forwardSignals?: boolean;
 }
 
 interface NormalizedCopyArgs {
@@ -47,18 +53,166 @@ const isAbsoluteRemotePath = (value: string): boolean => {
 };
 
 const resolveRemotePath = (connection: Connection, value: string): string => {
-    const remotePath = value.trim();
+    // Do not trim the caller's operand: spaces are part of the file name. Only
+    // the stored connection.remote_path is configuration and may be trimmed.
     const remoteBase = connection.remote_path?.trim();
 
-    if (!remoteBase || isAbsoluteRemotePath(remotePath)) {
-        return remotePath;
+    if (!remoteBase || isAbsoluteRemotePath(value)) {
+        return value;
     }
 
-    return path.posix.join(remoteBase, remotePath);
+    return path.posix.join(remoteBase, value);
 };
 
-const buildRemoteSpec = (connection: Connection, remotePath: string): string => {
-    return `${connection.user}@${connection.host}:${resolveRemotePath(connection, remotePath)}`;
+/** `<scp>` is the binary copy actually spawns, so probe that one. */
+const scpBinary = (): string => process.env.SSHYA_SCP_BIN?.trim() || 'scp';
+const sshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh';
+
+/**
+ * How the resolved scp speaks to the remote side:
+ * - `legacy`: the remote path is interpolated into the remote login shell.
+ * - `sftp-flag`: SFTP exists behind `-s` (OpenSSH 8.7 through 8.9).
+ * - `sftp-default`: SFTP is the default and `-s` may no longer exist (9.0+).
+ */
+export type ScpProtocol = 'legacy' | 'sftp-flag' | 'sftp-default';
+
+const protocolByBinaries = new Map<string, ScpProtocol>();
+
+const scpOptionCluster = (output: string): string | undefined => {
+    return /usage:\s*scp\s*\[([^\]]*)\]/i.exec(output)?.[1];
+};
+
+const parseOpenSshVersion = (output: string): [number, number] | undefined => {
+    const match = /OpenSSH[_\s](\d+)\.(\d+)/i.exec(output);
+    if (!match?.[1] || !match[2]) {
+        return undefined;
+    }
+    return [Number(match[1]), Number(match[2])];
+};
+
+const versionAtLeast = (version: [number, number], major: number, minor: number): boolean => {
+    return version[0] > major || (version[0] === major && version[1] >= minor);
+};
+
+/**
+ * Detect the scp protocol once per process. With SFTP the remote path travels
+ * over the protocol instead of being interpolated into the remote login shell,
+ * so spaces, quotes, `$()` and other metacharacters are literal and cannot
+ * execute anything.
+ *
+ * `scp -s` was added in OpenSSH 8.7 to opt into SFTP, and SFTP became the
+ * default in 9.0; `-s` still exists there (and `-O` opts back into the legacy
+ * protocol). Probe the exact binary copy will spawn with `-s`: without operands
+ * it only prints usage, so the option cluster tells us which client this is.
+ * `s` means the client accepts the SFTP opt-in (8.7+); `O` without `s` means a
+ * 9.0+ client whose usage line no longer advertises `-s`. When the probe yields
+ * no usage line (for example a wrapper or a fake test binary), fall back to
+ * `ssh -V` from the same OpenSSH installation to recognize 9.0+. Everything
+ * else stays on the legacy protocol.
+ */
+export const scpProtocol = (): ScpProtocol => {
+    const scp = scpBinary();
+    const ssh = sshBinary();
+    const cacheKey = `${scp}\0${ssh}`;
+    const cached = protocolByBinaries.get(cacheKey);
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    let protocol: ScpProtocol = 'legacy';
+    let optionCluster: string | undefined;
+    let probeRan = false;
+    try {
+        const probe = spawnSync(scp, ['-s'], {
+            encoding: 'utf8',
+            timeout: 5_000,
+            killSignal: 'SIGKILL',
+            windowsHide: true,
+        });
+        probeRan = probe.error === undefined;
+        if (probeRan) {
+            optionCluster = scpOptionCluster(`${probe.stderr ?? ''}${probe.stdout ?? ''}`);
+            if (probe.status === 0 || optionCluster?.includes('s')) {
+                protocol = 'sftp-flag';
+            } else if (optionCluster?.includes('O')) {
+                protocol = 'sftp-default';
+            }
+        }
+    } catch {
+        protocol = 'legacy';
+    }
+
+    // Unknown client (no recognizable usage): recognize OpenSSH 9.0+, where
+    // SFTP is the default even though -s is already gone.
+    if (protocol === 'legacy' && probeRan && optionCluster === undefined) {
+        try {
+            const versionProbe = spawnSync(ssh, ['-V'], {
+                encoding: 'utf8',
+                timeout: 5_000,
+                killSignal: 'SIGKILL',
+                windowsHide: true,
+            });
+            const version = parseOpenSshVersion(`${versionProbe.stderr ?? ''}${versionProbe.stdout ?? ''}`);
+            if (version && versionAtLeast(version, 9, 0)) {
+                protocol = 'sftp-default';
+            }
+        } catch {
+            // Keep the conservative legacy fallback.
+        }
+    }
+
+    protocolByBinaries.set(cacheKey, protocol);
+    return protocol;
+};
+
+/**
+ * SFTP starts in the remote home directory and does not expand `~`. Translate
+ * the two forms sshya accepted under the legacy SCP protocol into relative
+ * paths (`~/x` -> `x`, `~` -> `.`).
+ */
+const sftpRemotePath = (value: string): string => {
+    if (value === '~') {
+        return '.';
+    }
+    if (value.startsWith('~/')) {
+        const rest = value.slice(2);
+        return rest.length === 0 ? '.' : rest;
+    }
+    return value;
+};
+
+const formatScpHost = (host: string): string => {
+    const value = host.trim();
+    // scp's `[user@]host:path` syntax needs brackets around IPv6 addresses.
+    if (value.startsWith('[') && value.endsWith(']')) {
+        return value;
+    }
+    return value.includes(':') ? `[${value}]` : value;
+};
+
+const buildRemoteSpec = (connection: Connection, remotePath: string, sftp: boolean): string => {
+    const resolved = resolveRemotePath(connection, remotePath);
+    const target = sftp ? sftpRemotePath(resolved) : resolved;
+    return `${connection.user}@${formatScpHost(connection.host)}:${target}`;
+};
+
+/**
+ * The legacy SCP protocol builds `scp -t <path>` on the remote side, so the
+ * remote login shell interprets metacharacters and word-splits spaces. When
+ * the client cannot use SFTP, refuse those paths instead of letting the remote
+ * shell execute them. `*` and `?` stay allowed because legacy scp treated them
+ * as remote globs.
+ */
+const LEGACY_REMOTE_PATH_UNSAFE = /[\s\x00-\x1f\x7f`$;&|<>(){}[\]'"\\!#]/;
+
+export const legacyRemotePathProblem = (remotePath: string): string | undefined => {
+    if (remotePath.startsWith('-')) {
+        return `Refusing remote path "${remotePath}": it starts with "-", which the remote scp would parse as an option.`;
+    }
+    if (LEGACY_REMOTE_PATH_UNSAFE.test(remotePath)) {
+        return `Refusing remote path "${remotePath}": the local scp has no SFTP support (OpenSSH 8.7+ uses scp -s; 9.0+ uses SFTP by default), so the path would be interpreted by the remote login shell. Upgrade the local OpenSSH client or rename the remote path to avoid whitespace and shell metacharacters.`;
+    }
+    return undefined;
 };
 
 /**
@@ -98,9 +252,14 @@ export const buildCopyArgs = (
     connection: Connection,
     source: string,
     destination: string,
-    options: Pick<CopyOptions, 'download' | 'recursive' | 'preserve' | 'batchMode' | 'reuse' | 'hostKeyChecking'> = {},
+    options: Pick<CopyOptions, 'download' | 'recursive' | 'preserve' | 'batchMode' | 'reuse' | 'hostKeyChecking'> & {
+        /** Force a protocol instead of probing the scp binary. */
+        protocol?: ScpProtocol;
+    } = {},
 ): string[] => {
     const args: string[] = [];
+    const protocol = options.protocol ?? scpProtocol();
+    const sftp = protocol !== 'legacy';
     if (connection.key_path) {
         args.push('-i', expandHomePath(connection.key_path) ?? connection.key_path);
     }
@@ -119,15 +278,50 @@ export const buildCopyArgs = (
     if (options.preserve) {
         args.push('-p');
     }
+    if (protocol === 'sftp-flag') {
+        args.push('-s');
+    }
 
     if (options.download) {
-        args.push(buildRemoteSpec(connection, source), destination);
+        args.push(buildRemoteSpec(connection, source, sftp), destination);
     } else {
-        args.push(source, buildRemoteSpec(connection, destination));
+        args.push(source, buildRemoteSpec(connection, destination, sftp));
     }
 
     return args;
 };
+
+/** Non-interactive copies get this safety net unless `--timeout` overrides it. */
+export const DEFAULT_COPY_TIMEOUT_MS = 300_000;
+
+/**
+ * Resolve the CLI copy timeout. An explicit value always wins (`--timeout 0`
+ * disables the timeout). Otherwise JSON mode and non-TTY stdout get a 300 s
+ * safety net so an agent cannot hang forever on a stuck scp.
+ */
+export const resolveCopyTimeoutMs = (
+    timeoutMs: number | undefined,
+    options: { json?: boolean; stdoutIsTTY?: boolean } = {},
+): number | undefined => {
+    if (timeoutMs !== undefined) {
+        return Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : undefined;
+    }
+    const json = jsonEnabled(options.json);
+    const stdoutIsTTY = options.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
+    return json || !stdoutIsTTY ? DEFAULT_COPY_TIMEOUT_MS : undefined;
+};
+
+const invalidPathResult = (connection: Connection, problem: string): CopyResult => ({
+    ok: false,
+    alias: connection.alias,
+    exitCode: -1,
+    stdout: '',
+    stderr: `${problem}\n`,
+    timedOut: false,
+    durationMs: 0,
+    errorKind: 'invalid-path',
+    hint: problem,
+});
 
 export const executeCopy = (
     connection: Connection,
@@ -142,17 +336,16 @@ export const executeCopy = (
     const localOperand = expandHomePath(download ? destination : source) ?? (download ? destination : source);
     const problem = copyLocalOperandProblem(localOperand, localRole);
     if (problem) {
-        return Promise.resolve({
-            ok: false,
-            alias: connection.alias,
-            exitCode: -1,
-            stdout: '',
-            stderr: `${problem}\n`,
-            timedOut: false,
-            durationMs: 0,
-            errorKind: 'invalid-path',
-            hint: problem,
-        });
+        return Promise.resolve(invalidPathResult(connection, problem));
+    }
+
+    const protocol = scpProtocol();
+    const sftp = protocol !== 'legacy';
+    const remoteOperand = download ? source : destination;
+    const remotePath = resolveRemotePath(connection, remoteOperand);
+    const remoteProblem = sftp ? undefined : legacyRemotePathProblem(remotePath);
+    if (remoteProblem) {
+        return Promise.resolve(invalidPathResult(connection, remoteProblem));
     }
 
     const args = buildCopyArgs(
@@ -163,6 +356,7 @@ export const executeCopy = (
             ...options,
             batchMode: options.batchMode ?? true,
             reuse: options.reuse ?? true,
+            protocol,
         },
     );
     const timeoutMs = clampTimeoutMs(options.timeoutMs);
@@ -171,7 +365,7 @@ export const executeCopy = (
     const stderrCapture = new ByteCapture({ maxBytes: Math.min(maxBytes, 16 * 1024) });
 
     return new Promise<CopyResult>((resolve) => {
-        const child = spawn(process.env.SSHYA_SCP_BIN?.trim() || 'scp', args, {
+        const child = spawn(scpBinary(), args, {
             stdio: mode === 'inherit' ? ['inherit', 'inherit', 'pipe'] : ['ignore', 'pipe', 'pipe'],
             detached: process.platform !== 'win32',
         });
@@ -198,6 +392,13 @@ export const executeCopy = (
         let timedOut = false;
         let settled = false;
         let spawnError: string | undefined;
+
+        // scp runs detached so a timeout can kill its whole process group.
+        // CLI runs opt in to relaying Ctrl+C/SIGTERM so it cannot outlive
+        // sshya; the MCP server must never install process-level handlers.
+        const uninstallSignals = options.forwardSignals === true
+            ? installSignalForwarding(killChild)
+            : undefined;
 
         child.stdout?.on('data', (chunk: Buffer | string) => {
             stdoutCapture.write(chunk);
@@ -232,11 +433,30 @@ export const executeCopy = (
             settled = true;
             if (killTimer) clearTimeout(killTimer);
             if (forceKillTimer) clearTimeout(forceKillTimer);
+            uninstallSignals?.();
             const ok = exitCode === 0 && !timedOut;
             const stderr = stderrCapture.text();
             const failure = spawnError
                 ? spawnFailure(spawnError)
-                : classifySshError(stderr, { timedOut, exitCode, timeoutMs });
+                // scp exits 1 for nearly every failure, including connection
+                // refused, DNS, host-key, and auth errors. Passing 0 on success
+                // and undefined on failure keeps the shared SSH transport rules
+                // eligible (they only run for 255 or null/undefined) instead of
+                // hiding them behind scp's exit code.
+                : classifySshError(stderr, { timedOut, exitCode: exitCode === 0 ? 0 : undefined, timeoutMs });
+            // A silent failure (scp exited non-zero without stderr) leaves
+            // classifySshError undefined because the real code was hidden.
+            // Build a stable generic failure so the caller still gets an
+            // errorKind and hint with the actual exit code.
+            const silentFailure = failure === undefined && !ok
+                ? {
+                    kind: 'unknown' as SshErrorKind,
+                    hint: exitCode === null
+                        ? 'scp exited without a status or stderr output. Check the connection with `sshya doctor --probe` and retry with a terminal to see scp diagnostics.'
+                        : `scp exited with code ${exitCode} without writing to stderr. Check the path, permissions, and free space, or run scp by hand to see its diagnostics.`,
+                }
+                : undefined;
+            const effectiveFailure = failure ?? silentFailure;
 
             resolve({
                 ok,
@@ -246,7 +466,7 @@ export const executeCopy = (
                 stderr,
                 timedOut,
                 durationMs: Date.now() - startedAt,
-                ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+                ...(effectiveFailure ? { errorKind: effectiveFailure.kind, hint: effectiveFailure.hint } : {}),
             });
         };
 
@@ -331,6 +551,7 @@ export async function copyConnectionPrompt(
     const connection = lookup.connection;
     recordConnectionUsage(connection.alias);
 
+    const timeoutMs = resolveCopyTimeoutMs(options.timeoutMs, { json });
     const result = await executeCopy(
         connection,
         source,
@@ -339,9 +560,12 @@ export async function copyConnectionPrompt(
             download,
             recursive,
             preserve,
-            timeoutMs: options.timeoutMs,
+            timeoutMs,
             reuse: options.reuse,
             hostKeyChecking: options.hostKeyChecking,
+            // The CLI owns the terminal: relay Ctrl+C / SIGTERM to the detached
+            // scp client instead of leaving it running.
+            forwardSignals: true,
         },
         json ? 'capture' : 'inherit',
     );
@@ -349,7 +573,7 @@ export async function copyConnectionPrompt(
     if (json) {
         printJson(result);
     } else if (result.timedOut) {
-        console.error(chalk.red(`Transfer timed out after ${options.timeoutMs}ms`));
+        console.error(chalk.red(`Transfer timed out after ${timeoutMs}ms`));
         if (result.hint) {
             console.error(chalk.grey(result.hint));
         }

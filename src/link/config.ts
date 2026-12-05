@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { expandHomePath, getDbPath } from '../database';
+import { expandHomePath, getDbPath } from '../dbPath';
 
 /**
  * Maps a key path as lazybackup sees it (inside its container) to where the
@@ -41,6 +41,12 @@ export interface LinkState {
   lastSyncAt?: number;
   lastAttemptAt?: number;
   lastError?: string;
+  /**
+   * Last on-demand refresh triggered by a missing alias (see
+   * `syncLinkForAliasMiss`). It has its own short backoff and deliberately
+   * does not count as a sync for the TTL, so key authorization is not deferred.
+   */
+  lastAliasMissAt?: number;
   /** lazybackup server id → last failed key authorization (auto-sync backs off). */
   authorizeFailures?: Record<string, { at: number; error: string }>;
 }
@@ -52,21 +58,56 @@ const linkDir = (): string => path.dirname(getDbPath());
 export const getLinkConfigPath = (): string => path.join(linkDir(), 'link.json');
 const getLinkStatePath = (): string => path.join(linkDir(), 'link-state.json');
 
+/**
+ * Read a JSON file, separating the ordinary cases:
+ * - ENOENT (or any read error): no file, `undefined`.
+ * - empty file: `undefined`.
+ * - corrupt JSON: `undefined`, but the file is left untouched. Callers treat
+ *   it as empty; the next successful write repairs it (writes are atomic), so
+ *   a corrupt state does not delete data or force a tight retry loop.
+ */
 const readJson = <T>(file: string): T | undefined => {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(file, 'utf8');
-    return raw.trim() ? (JSON.parse(raw) as T) : undefined;
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    // ENOENT (nothing stored yet) and unreadable files both mean "no data".
+    return undefined;
+  }
+  if (!raw.trim()) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(raw) as T;
   } catch {
     return undefined;
   }
 };
 
-const writeJson = (file: string, value: unknown, mode?: number): void => {
+/**
+ * Write JSON through a temp file in the same directory plus an atomic rename.
+ * The temp file is created 0600 and keeps that mode after the rename, so an
+ * existing world-readable file is tightened and readers never see half a file.
+ */
+const writeJson = (file: string, value: unknown, mode: number = 0o600): void => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, mode ? { mode } : undefined);
-  if (mode) {
-    // writeFileSync only applies mode on create; tighten an existing file too.
-    fs.chmodSync(file, mode);
+  const temp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`,
+  );
+  try {
+    fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode });
+    // writeFileSync applies the process umask; set the exact mode on the temp
+    // file so the rename publishes it unchanged.
+    fs.chmodSync(temp, mode);
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // Best effort: a leftover temp file is harmless.
+    }
+    throw err;
   }
 };
 
@@ -126,10 +167,19 @@ export const deleteLinkConfig = (): boolean => {
   return existed;
 };
 
-export const readLinkState = (): LinkState => readJson<LinkState>(getLinkStatePath()) ?? {};
+export const readLinkState = (): LinkState => {
+  const state = readJson<LinkState>(getLinkStatePath());
+  return state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+};
 
+/** Both files hold secrets or server details: always 0600. */
 export const writeLinkState = (state: LinkState): void => {
-  writeJson(getLinkStatePath(), state);
+  writeJson(getLinkStatePath(), state, 0o600);
+};
+
+/** Forget sync history (for example when `link set` points at another URL). */
+export const clearLinkState = (): void => {
+  fs.rmSync(getLinkStatePath(), { force: true });
 };
 
 /** Show that a secret is set without printing it. */

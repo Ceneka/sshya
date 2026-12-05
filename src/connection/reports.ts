@@ -9,7 +9,7 @@ import {
   getReportsPath,
   readReports,
 } from '../feedback/store';
-import { fail, jsonEnabled, printJson } from '../output';
+import { failCommand, jsonEnabled, printJson } from '../output';
 
 /**
  * `sshya reports`: review problem reports that agents filed through the
@@ -47,7 +47,17 @@ export const reportsCommand = async (
   }
 
   if (verb === 'clear') {
-    const removed = clearReports(id ? [findReport(id)?.id ?? id] : undefined);
+    let removed: number;
+    if (id) {
+      const report = findReport(id);
+      if (!report) {
+        failCommand(`No report with id "${id}". List them with "sshya reports".`, 'not_found', json);
+        return;
+      }
+      removed = clearReports([report.id]);
+    } else {
+      removed = clearReports();
+    }
     if (json) {
       printJson({ ok: true, removed });
     } else {
@@ -58,11 +68,11 @@ export const reportsCommand = async (
 
   if (verb === 'show' || verb === 'open') {
     if (!id) {
-      fail(`Usage: sshya reports ${verb} <id>`);
+      failCommand(`Usage: sshya reports ${verb} <id>`, 'invalid_input', json);
     }
     const report = findReport(id!);
     if (!report) {
-      fail(`No report with id "${id}". List them with "sshya reports".`);
+      failCommand(`No report with id "${id}". List them with "sshya reports".`, 'not_found', json);
     }
     if (verb === 'show') {
       if (json) {
@@ -86,7 +96,11 @@ export const reportsCommand = async (
     return;
   }
 
-  fail(`Unknown action "${action}". Use list, show <id>, open <id> [--open], export, or clear [id].`);
+  failCommand(
+    `Unknown action "${action}". Use list, show <id>, open <id> [--open], export, or clear [id].`,
+    'invalid_input',
+    json,
+  );
 };
 
 const openInBrowser = (url: string): void => {
