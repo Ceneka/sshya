@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { classifySshError } from './errors';
+import { classifySshError, isTransportErrorKind } from './errors';
 
 describe('classifySshError', () => {
   test('returns undefined for success', () => {
@@ -169,5 +169,31 @@ describe('classifySshError', () => {
     expect(transport?.kind).toBe('unknown');
     expect(transport?.hint).toContain('timeoutMs');
     expect(transport?.hint).toContain('--timeout');
+  });
+
+  test('marks every client-side failure kind as a transport error', () => {
+    // Callers such as grep_remote replace classifySshError's hint with their
+    // own, so the set must cover every kind the client rules can produce,
+    // including algorithm negotiation and an unrecognized transport failure.
+    for (const kind of [
+      'ssh-missing',
+      'host-key',
+      'host-key-changed',
+      'algorithm',
+      'dns',
+      'refused',
+      'timeout',
+      'auth',
+      'key',
+      'network',
+      'shell',
+      'unknown',
+    ]) {
+      expect({ kind, transport: isTransportErrorKind(kind) }).toEqual({ kind, transport: true });
+    }
+    for (const kind of ['remote', 'remote-command', 'remote-permission', 'tty', 'sudo_password', 'invalid-path', 'grep_failed']) {
+      expect({ kind, transport: isTransportErrorKind(kind) }).toEqual({ kind, transport: false });
+    }
+    expect(isTransportErrorKind(undefined)).toBe(false);
   });
 });

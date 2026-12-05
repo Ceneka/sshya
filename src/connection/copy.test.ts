@@ -279,6 +279,19 @@ describe('executeCopy', () => {
     expect(result.exitCode).toBe(1);
     expect(result.errorKind).toBe('refused');
   });
+
+  test('keeps an errorKind and hint when scp fails without stderr', async () => {
+    process.env.SSHYA_SCP_BIN = writeScript('scp-silent.sh', 'exit 1');
+
+    const result = await executeCopy(connection, '/tmp/local', '/tmp/remote');
+
+    expect(result.ok).toBe(false);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toBe('');
+    expect(result.errorKind).toBe('unknown');
+    expect(result.hint).toContain('scp exited with code 1');
+    expect(result.hint).toContain('without writing to stderr');
+  });
 });
 
 describe('copy timeout', () => {
