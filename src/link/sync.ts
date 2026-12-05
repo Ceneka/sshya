@@ -239,8 +239,11 @@ export const planSync = (
 
   // Stable alias per server, without ever moving an already-linked server to
   // a different host: reserve the current alias of every linked connection
-  // whose remote name still produces that same slug. New servers (including a
-  // duplicate name with a smaller id) then get a suffix instead of stealing it.
+  // whose server still exists, even when the alias carries a duplicate-name
+  // suffix such as `web-2`. New servers (including a duplicate name with a
+  // smaller id) then get a suffix instead of stealing it. An alias is only
+  // released when its owner was really renamed (the remote name now produces
+  // another slug) or disappeared.
   const remoteById = new Map(snapshot.servers.map(server => [server.id, server]));
   const reservedByServer = new Map<string, string>();
   const aliasOwners = new Map<string, string>();
@@ -249,40 +252,60 @@ export const planSync = (
       continue;
     }
     const remote = remoteById.get(connection.link.id);
-    if (
-      remote
-      && aliasFromName(remote.name) === connection.alias
-      && !aliasOwners.has(connection.alias)
-    ) {
-      reservedByServer.set(remote.id, connection.alias);
-      aliasOwners.set(connection.alias, remote.id);
+    if (!remote) {
+      continue;
     }
+    const nextSlug = aliasFromName(remote.name);
+    const unchangedName = connection.link.name
+      ? aliasFromName(connection.link.name) === nextSlug
+      // Legacy link without a recorded name: `web` and `web-2` still belong to
+      // the same display name; `web-prod` does not.
+      : connection.alias === nextSlug
+        || (
+          connection.alias.startsWith(`${nextSlug}-`)
+          && /^[0-9]+$/.test(connection.alias.slice(nextSlug.length + 1))
+        );
+    if (!unchangedName || aliasOwners.has(connection.alias)) {
+      continue;
+    }
+    reservedByServer.set(remote.id, connection.alias);
+    aliasOwners.set(connection.alias, remote.id);
   }
 
-  const desired: Desired[] = [...snapshot.servers]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map(server => {
-      let alias = reservedByServer.get(server.id);
-      if (!alias) {
-        const base = aliasFromName(server.name);
-        alias = base;
-        for (let n = 2; aliasOwners.has(alias); n++) {
-          alias = `${base}-${n}`;
-        }
-        aliasOwners.set(alias, server.id);
+  const linkedServerIds = new Set(
+    local
+      .filter(connection => connection.link && remoteById.has(connection.link.id))
+      .map(connection => connection.link!.id),
+  );
+  const sortedServers = [...snapshot.servers].sort((a, b) => a.id.localeCompare(b.id));
+  const desiredFor = (server: LazybackupServer): Desired => {
+    let alias = reservedByServer.get(server.id);
+    if (!alias) {
+      const base = aliasFromName(server.name);
+      alias = base;
+      for (let n = 2; aliasOwners.has(alias); n++) {
+        alias = `${base}-${n}`;
       }
-      const { keyPath, warning } = describeKey(server, alias, snapshot, keyMap, options.exists, options.vaultKeys);
-      return {
-        server,
-        alias,
-        user: server.username.trim(),
-        host: server.host.trim(),
-        port: portString(server.port),
-        keyPath,
-        warning,
-        needsDeviceKey: !keyPath && server.authType === 'key',
-      };
-    });
+      aliasOwners.set(alias, server.id);
+    }
+    const { keyPath, warning } = describeKey(server, alias, snapshot, keyMap, options.exists, options.vaultKeys);
+    return {
+      server,
+      alias,
+      user: server.username.trim(),
+      host: server.host.trim(),
+      port: portString(server.port),
+      keyPath,
+      warning,
+      needsDeviceKey: !keyPath && server.authType === 'key',
+    };
+  };
+  // Linked servers claim their aliases before new ones, so a renamed linked
+  // server does not lose its new slug to a brand-new server with a smaller id.
+  const desired: Desired[] = [
+    ...sortedServers.filter(server => linkedServerIds.has(server.id)).map(desiredFor),
+    ...sortedServers.filter(server => !linkedServerIds.has(server.id)).map(desiredFor),
+  ];
 
   const remoteIds = new Set(snapshot.servers.map(server => server.id));
   const next: Connection[] = [];
@@ -426,15 +449,31 @@ const AUTHORIZE_BACKOFF_MS = 24 * 60 * 60_000;
 const AUTHORIZE_TIMEOUT_MS = 45_000;
 const AUTO_AUTHORIZE_BUDGET_MS = 10_000;
 const AUTHORIZE_CONCURRENCY = 4;
+/**
+ * Starting a request with less time than this left is pointless: the abort
+ * would be mapped to `link_unreachable` and look like a server failure. Treat
+ * that server as skipped (retried next sync) instead.
+ */
+const MIN_AUTHORIZE_REQUEST_MS = 1_500;
+/** Permanent authorization failures worth a 24 h backoff. */
+const PERMANENT_AUTHORIZE_ERRORS = new Set(['link_forbidden', 'link_unsupported', 'link_authorize_failed']);
+const FATAL_AUTHORIZE_ERRORS = new Set([
+  ...PERMANENT_AUTHORIZE_ERRORS,
+  'link_unauthorized',
+  'link_access_blocked',
+]);
+
+const isPermanentAuthorizeError = (error: Error): boolean =>
+  error instanceof LinkFetchError && PERMANENT_AUTHORIZE_ERRORS.has(error.errorKind);
 
 interface AuthorizeOutcome {
   ok: Set<string>;
   failed: Map<string, Error>;
   /**
-   * Never sent because the budget ran out before reaching them. These are not
-   * failures: no 24 h backoff, retried on the next sync. A fatal error still
-   * marks the remaining servers as failed with that same error (retrying any
-   * of them would fail identically).
+   * Never sent, or cut short by the budget or a transient network error. These
+   * are not failures: no 24 h backoff, retried on the next sync. A fatal
+   * permanent error still marks the remaining servers as failed with that same
+   * error (retrying any of them would fail identically).
    */
   skipped: Set<string>;
 }
@@ -464,10 +503,14 @@ const authorizeServers = async (
       }
       const remaining = deadline ? deadline - Date.now() : AUTHORIZE_TIMEOUT_MS;
       if (fatal) {
-        outcome.failed.set(item.serverId, fatal);
+        if (isPermanentAuthorizeError(fatal)) {
+          outcome.failed.set(item.serverId, fatal);
+        } else {
+          outcome.skipped.add(item.serverId);
+        }
         continue;
       }
-      if (remaining <= 0) {
+      if (remaining < MIN_AUTHORIZE_REQUEST_MS) {
         outcome.skipped.add(item.serverId);
         continue;
       }
@@ -479,10 +522,16 @@ const authorizeServers = async (
         outcome.ok.add(item.serverId);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
-        if (err instanceof LinkFetchError && ['link_forbidden', 'link_unsupported', 'link_unauthorized', 'link_access_blocked'].includes(err.errorKind)) {
+        if (err instanceof LinkFetchError && FATAL_AUTHORIZE_ERRORS.has(err.errorKind)) {
           fatal = error;
         }
-        outcome.failed.set(item.serverId, error);
+        // Only permanent failures get a 24 h backoff. A timeout (the budget
+        // abort maps to `link_unreachable`) is retried on the next sync.
+        if (isPermanentAuthorizeError(error)) {
+          outcome.failed.set(item.serverId, error);
+        } else {
+          outcome.skipped.add(item.serverId);
+        }
       }
     }
   };

@@ -3,6 +3,7 @@ import {
   hasControlCharacters,
   isValidPortValue,
   loadConnectionSchema,
+  normalizePortInput,
   parsePortValue,
 } from './schema';
 
@@ -24,6 +25,14 @@ describe('port validation', () => {
     }
     expect(isValidPortValue(undefined)).toBe(true);
     expect(isValidPortValue('70000')).toBe(false);
+  });
+
+  test('empties mean "no port" instead of a zero port', () => {
+    expect(normalizePortInput('')).toBeUndefined();
+    expect(normalizePortInput('   ')).toBeUndefined();
+    expect(normalizePortInput(undefined)).toBeUndefined();
+    expect(normalizePortInput(' 2222 ')).toBe(' 2222 ');
+    expect(normalizePortInput(2222)).toBe(2222);
   });
 });
 
@@ -61,5 +70,12 @@ describe('connection schema', () => {
     expect(schema.safeParse({ alias: 'web', user: 'root', host: 'x', port: '70000' }).success).toBe(false);
     expect(schema.safeParse({ alias: 'web', user: 'root', host: 'x', port: '2222' }).success).toBe(true);
     expect(schema.safeParse({ alias: 'web', user: 'root', host: 'x', port: 2222 }).success).toBe(true);
+  });
+
+  test('normalizes an empty port prompt to undefined', async () => {
+    const schema = await loadConnectionSchema();
+
+    expect(schema.parse({ alias: 'web', user: 'root', host: 'x', port: '' }).port).toBeUndefined();
+    expect(schema.parse({ alias: 'web', user: 'root', host: 'x', port: '   ' }).port).toBeUndefined();
   });
 });

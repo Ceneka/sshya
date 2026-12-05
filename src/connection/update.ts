@@ -1,9 +1,9 @@
 import chalk from '../lib/color';
 import { getConnectionByAlias, updateConnection, type Connection } from '../database';
-import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
+import { cancelPrompt, confirmPostSaveTest, isPromptCancellation } from '../helpers/promptCancel';
 import { selectAlias } from '../helpers/selectAlias';
 import { errorKindOf, jsonEnabled, printJson } from '../output';
-import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
+import { InvalidConnectionInputError, isValidPortValue, loadConnectionSchema } from '../schema';
 import { isStoreError } from '../storeError';
 import { summarizeTestResult, testConnection, type TestResult } from './test';
 
@@ -31,6 +31,19 @@ const applyUpdates = async (
   connection: Connection,
   options: UpdateOptions,
 ): Promise<{ alias: string; user: string; host: string; port?: string; key_path?: string; remote_path?: string }> => {
+  // Only validate what the user actually changes. A legacy store can hold an
+  // invalid port such as "abc"; that must not make an unrelated `--user` edit
+  // fail with a generic port error.
+  if (
+    options.port === undefined
+    && connection.port !== undefined
+    && !isValidPortValue(connection.port)
+  ) {
+    throw new InvalidConnectionInputError(
+      `Stored port '${connection.port}' is invalid; pass --port to fix it.`,
+    );
+  }
+
   const merged = {
     alias: options.newAlias ?? connection.alias,
     user: options.user ?? connection.user,
@@ -182,16 +195,7 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
         return;
       }
 
-      const { test } = await prompt([
-        {
-          type: 'confirm',
-          name: 'test',
-          message: 'Do you want to test the updated connection now?',
-          default: true,
-        },
-      ]);
-
-      if (test) {
+      if (await confirmPostSaveTest('Do you want to test the updated connection now?')) {
         const result = await runPostUpdateTest(saved.connection, json);
         if (!result.ok) {
           process.exitCode = 1;

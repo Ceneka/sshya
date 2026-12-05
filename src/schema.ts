@@ -49,6 +49,20 @@ export const isValidPortValue = (value: string | number | undefined): boolean =>
   value === undefined || parsePortValue(value) !== undefined;
 
 /**
+ * An empty interactive answer (`''` or whitespace) means "no port". Normalize
+ * it to `undefined` before validation/conversion: `Number('')` is `0`, which
+ * is not a valid port.
+ */
+export const normalizePortInput = (
+  value: string | number | undefined,
+): string | number | undefined => {
+  if (typeof value === 'string' && value.trim() === '') {
+    return undefined;
+  }
+  return value;
+};
+
+/**
  * Load the connection schema on demand.
  *
  * Zod is one of the most expensive modules to evaluate, and most CLI commands
@@ -71,6 +85,7 @@ export const loadConnectionSchema = (): Promise<ZodType<ConnectionInput>> => {
     key_path: z.string().optional(),
     port: z.union([z.string(), z.number()])
       .optional()
+      .transform(value => normalizePortInput(value))
       .refine(isValidPortValue, 'Port must be an integer between 1 and 65535.'),
     remote_path: z.string().optional(),
     readonly: z.boolean().optional(),

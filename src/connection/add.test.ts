@@ -131,6 +131,47 @@ describe('add/update input validation', () => {
     expect(payload.connection?.port).toBe('2222');
   });
 
+  test('an empty --port means no port, not port 0', () => {
+    const dbPath = nextDbPath();
+    const result = runCli(['add', 'web', 'root@x', '--port', '', '--json'], dbPath);
+    const payload = JSON.parse(result.stdout) as AddPayload;
+
+    expect(result.status).toBe(0);
+    expect(payload.ok).toBe(true);
+    expect(payload.connection?.port).toBeUndefined();
+    expect(readDb(dbPath)[0]?.port).toBeUndefined();
+  });
+
+  test('update --port "" clears the stored port', () => {
+    const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: 'x', port: '2222' }]);
+    const result = runCli(['update', 'web', '--port', '', '--json'], dbPath);
+    const payload = JSON.parse(result.stdout) as AddPayload;
+
+    expect(result.status).toBe(0);
+    expect(payload.ok).toBe(true);
+    expect(payload.connection?.port).toBeUndefined();
+    expect(readDb(dbPath)[0]?.port).toBeUndefined();
+  });
+
+  test('a legacy invalid stored port fails clearly unless --port fixes it', () => {
+    const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: 'x', port: 'abc' }]);
+
+    const blocked = runCli(['update', 'web', '--user', 'deploy', '--json'], dbPath);
+    const blockedPayload = JSON.parse(blocked.stdout) as AddPayload;
+    expect(blocked.status).toBe(1);
+    expect(blockedPayload.ok).toBe(false);
+    expect(blockedPayload.errorKind).toBe('invalid_input');
+    expect(blockedPayload.error).toContain("Stored port 'abc' is invalid; pass --port to fix it");
+    expect(readDb(dbPath)[0]).toMatchObject({ user: 'root', port: 'abc' });
+
+    const fixed = runCli(['update', 'web', '--port', '2222', '--json'], dbPath);
+    const fixedPayload = JSON.parse(fixed.stdout) as AddPayload;
+    expect(fixed.status).toBe(0);
+    expect(fixedPayload.ok).toBe(true);
+    expect(fixedPayload.connection?.port).toBe('2222');
+    expect(readDb(dbPath)[0]?.port).toBe('2222');
+  });
+
   test('update applies the same port and alias validation', () => {
     const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: 'x' }]);
 

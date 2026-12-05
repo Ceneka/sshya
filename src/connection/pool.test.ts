@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { poolClose, poolStatus } from './pool';
+
+const repoRoot = path.resolve(import.meta.dir, '../..');
 
 let tempDir: string;
 let sshPath: string;
@@ -109,4 +112,57 @@ describe('pool', () => {
     expect(calls).toHaveLength(2);
     expect(calls.every(line => line.includes('-O exit'))).toBe(true);
   });
+
+  test('a wedged probe cannot keep the CLI alive after its timeout', () => {
+    const lingeringPids = path.join(tempDir, 'lingering.pids');
+    const slowSsh = path.join(tempDir, 'slow-ssh');
+    fs.writeFileSync(
+      slowSsh,
+      [
+        '#!/bin/sh',
+        '# Do not exec: the shell waits on a child that inherits the pipes, like a',
+        '# real ssh wrapper holding the stdio open after the wrapper is killed.',
+        'sleep 30 &',
+        `echo $! >> '${lingeringPids}'`,
+        'wait',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const started = Date.now();
+    const result = spawnSync(process.execPath, [path.join(repoRoot, 'index.ts'), 'pool', 'list', '--json'], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        SSHYA_DB: process.env.SSHYA_DB!,
+        SSHYA_SSH_BIN: slowSsh,
+        SSHYA_LINK_AUTO: '0',
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    const elapsed = Date.now() - started;
+
+    try {
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      // The probe timeout is 2 s. Without destroying the pipes and unref'ing
+      // the child, the CLI stays alive until the 30 s grandchild exits.
+      expect(elapsed).toBeLessThan(4_000);
+      const payload = JSON.parse(result.stdout) as { entries: Array<{ alive: boolean }> };
+      expect(payload.entries.every(entry => !entry.alive)).toBe(true);
+    } finally {
+      try {
+        for (const line of fs.readFileSync(lingeringPids, 'utf8').trim().split('\n').filter(Boolean)) {
+          const pid = Number(line);
+          if (Number.isInteger(pid) && pid > 0) {
+            process.kill(pid, 'SIGKILL');
+          }
+        }
+      } catch {
+        // Already gone.
+      }
+    }
+  }, 15_000);
 });

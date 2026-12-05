@@ -80,6 +80,12 @@ const runControlProbe = (args: string[], timeoutMs: number): Promise<ControlProb
       } catch {
         // Already gone.
       }
+      // A probe can leave a grandchild (or a script wrapper) holding the pipe
+      // write ends. Destroy our read ends and unref the child so the CLI can
+      // exit as soon as the timeout resolves instead of waiting for them.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
       finish(null);
     }, timeoutMs);
 

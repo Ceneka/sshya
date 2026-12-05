@@ -314,4 +314,50 @@ describe('CLI cancellation', () => {
       pty.child.kill('SIGKILL');
     }
   }, 20_000);
+
+  test.skipIf(!hasScript)('add accepts an empty port and Esc at the post-save test exits 0', async () => {
+    const alias = 'empty-port';
+    const stderrPath = path.join(tempDir, 'add-empty-port.stderr');
+    const pty = startPty(['index.ts', 'add'], {}, stderrPath);
+
+    try {
+      await pty.waitFor(() => pty.output().includes('Alias:'), 'the alias prompt');
+      pty.send(`${alias}\r`);
+      await pty.waitFor(() => pty.output().includes('User:'), 'the user prompt');
+      pty.send('\r');
+      await pty.waitFor(() => pty.output().includes('Host/IP:'), 'the host prompt');
+      pty.send('127.0.0.2\r');
+      await pty.waitFor(() => pty.output().includes('Port (optional):'), 'the port prompt');
+      pty.send('\r');
+      await pty.waitFor(() => pty.output().includes('Path to key (optional):'), 'the key prompt');
+      pty.send('\r');
+      await pty.waitFor(
+        () => pty.output().includes('Remote working directory (optional):'),
+        'the remote path prompt',
+      );
+      pty.send('\r');
+      await pty.waitFor(
+        () => pty.output().includes('Do you want to test the new connection now?'),
+        'the post-save test confirmation',
+      );
+      // The connection is already saved; cancelling the optional test is not a
+      // command failure.
+      pty.send('\u001B');
+
+      const result = await pty.result;
+      expect(result.timedOut).toBe(false);
+      expect(result.code).toBe(0);
+      expect(result.stderr).not.toContain('Cancelled by user.');
+
+      const saved = (JSON.parse(fs.readFileSync(dbPath, 'utf8')) as Array<{
+        alias: string;
+        host: string;
+        port?: string;
+      }>).find(connection => connection.alias === alias);
+      expect(saved).toMatchObject({ alias, host: '127.0.0.2' });
+      expect(saved?.port).toBeUndefined();
+    } finally {
+      pty.child.kill('SIGKILL');
+    }
+  }, 20_000);
 });

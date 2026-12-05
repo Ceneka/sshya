@@ -196,6 +196,67 @@ describe('planSync', () => {
     expect(second.next.find(c => c.link?.id === 'aaa-new')?.alias).toBe('web');
   });
 
+  test('a duplicate-name suffix belongs to its linked owner too', () => {
+    const local: Connection[] = [
+      {
+        id: 1, alias: 'web', user: 'root', host: '10.0.0.1',
+        link: { source: 'lazybackup', id: 'old-a', name: 'Web', auth: 'password' },
+      },
+      {
+        id: 2, alias: 'web-2', user: 'root', host: '10.0.0.2',
+        link: { source: 'lazybackup', id: 'old-b', name: 'Web', auth: 'password' },
+      },
+    ];
+    const snapshot = {
+      servers: [
+        // New server, smaller id, same display name.
+        server({ id: 'aaa-new', name: 'Web', host: '10.0.0.3', authType: 'password', systemKeyPath: null }),
+        server({ id: 'old-a', name: 'Web', host: '10.0.0.1', authType: 'password', systemKeyPath: null }),
+        server({ id: 'old-b', name: 'Web', host: '10.0.0.2', authType: 'password', systemKeyPath: null }),
+      ],
+      keys: [],
+    };
+
+    const { next, report } = planSync(local, snapshot, opts);
+    expect(next.map(c => [c.alias, c.host])).toEqual([
+      ['web', '10.0.0.1'],
+      ['web-2', '10.0.0.2'],
+      ['web-3', '10.0.0.3'],
+    ]);
+    expect(report.updated).toEqual([]);
+    expect(report.added).toEqual(['web-3']);
+
+    const second = planSync(next, snapshot, opts);
+    expect(second.report.unchanged).toBe(3);
+    expect(second.next.map(c => [c.alias, c.host])).toEqual([
+      ['web', '10.0.0.1'],
+      ['web-2', '10.0.0.2'],
+      ['web-3', '10.0.0.3'],
+    ]);
+  });
+
+  test('a real remote rename frees the old alias for a new server', () => {
+    const local: Connection[] = [{
+      id: 1, alias: 'web', user: 'root', host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 'old', name: 'Web', auth: 'password' },
+    }];
+    const snapshot = {
+      servers: [
+        server({ id: 'aaa-new', name: 'Web', host: '10.0.0.2', authType: 'password', systemKeyPath: null }),
+        server({ id: 'old', name: 'Database', host: '10.0.0.1', authType: 'password', systemKeyPath: null }),
+      ],
+      keys: [],
+    };
+
+    const { next, report } = planSync(local, snapshot, opts);
+    expect(next.map(c => [c.alias, c.host])).toEqual([
+      ['database', '10.0.0.1'],
+      ['web', '10.0.0.2'],
+    ]);
+    expect(report.updated).toEqual(['database']);
+    expect(report.added).toEqual(['web']);
+  });
+
   test('resolves vault keys by path and warns about pasted or password auth', () => {
     const keyFile = path.join(home, '.ssh', 'vault_key');
     const { next, report } = planSync([], {
@@ -467,7 +528,7 @@ describe('syncLink authorization budget', () => {
       if (url.includes('/authorize-key')) {
         authorizeCalls++;
         await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, 70);
+          const timer = setTimeout(resolve, 700);
           init?.signal?.addEventListener('abort', () => {
             clearTimeout(timer);
             reject(new Error('aborted'));
@@ -478,19 +539,69 @@ describe('syncLink authorization budget', () => {
       throw new Error(`unexpected ${url}`);
     };
 
-    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 250 });
+    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 2_000 });
     const failures = readLinkState().authorizeFailures ?? {};
 
     expect(authorizeCalls).toBeGreaterThan(0);
     expect(authorizeCalls).toBeLessThan(servers.length);
-    // `planSync` orders ids lexicographically; s9 is the last one and is never
-    // attempted, so it must have no failure/backoff record.
-    expect(Object.keys(failures)).not.toContain('s9');
+    // Servers the budget stopped before reaching are skipped, with no 24 h
+    // failure/backoff record; the last one is definitely among them.
+    expect(Object.keys(failures)).toEqual([]);
     expect(report.authorized).not.toContain('server-9');
     expect(report.warnings.find(warning => warning.alias === 'server-9')?.kind).toBe('inline_key');
-    // The ones that were attempted and timed out are still failures.
-    expect(Object.keys(failures).length).toBeGreaterThan(0);
-    expect(report.authorizationFailed).toBe(true);
+    expect(report.authorizationFailed).toBe(false);
+  });
+
+  test('a slow authorization cut by the budget is skipped, not backed off for 24 h', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    let authorizeCalls = 0;
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (url.endsWith('/api/servers')) return jsonResponse([authorizeServer()]);
+      if (url.endsWith('/api/ssh-keys')) return jsonResponse({ storedKeys: [] });
+      if (url.includes('/authorize-key')) {
+        authorizeCalls++;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 5_000);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          }, { once: true });
+        });
+        return jsonResponse({ status: 'added' });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const started = Date.now();
+    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 1_600 });
+    const elapsed = Date.now() - started;
+
+    expect(authorizeCalls).toBe(1);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(report.authorized).toEqual([]);
+    expect(report.authorizationFailed).toBe(false);
+    expect(readLinkState().authorizeFailures).toBeUndefined();
+  });
+
+  test('a budget too small to start a request never calls lazybackup', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    let authorizeCalls = 0;
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith('/api/servers')) return jsonResponse([authorizeServer()]);
+      if (url.endsWith('/api/ssh-keys')) return jsonResponse({ storedKeys: [] });
+      if (url.includes('/authorize-key')) {
+        authorizeCalls++;
+        return jsonResponse({ status: 'added' });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const report = await syncLink({ fetchImpl, authorize: 'auto', authorizeBudgetMs: 100 });
+
+    expect(authorizeCalls).toBe(0);
+    expect(report.authorized).toEqual([]);
+    expect(report.authorizationFailed).toBe(false);
+    expect(readLinkState().authorizeFailures).toBeUndefined();
   });
 
   test('a local key-generation failure does not back every server off', async () => {

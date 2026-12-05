@@ -133,14 +133,21 @@ describe('host key flag conflicts', () => {
 });
 
 describe('strict --timeout parsing', () => {
-  test('test and doctor reject invalid or negative timeouts', () => {
+  test('run/test/copy/doctor reject invalid, negative, or empty timeouts', () => {
     const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: '127.0.0.1' }]);
 
     for (const args of [
+      ['run', 'web', '--json', '--timeout', 'soon', '--', 'true'],
+      ['run', 'web', '--json', '--timeout', '', '--', 'true'],
+      ['run', 'web', '--json', '--timeout', '   ', '--', 'true'],
       ['test', 'web', '--timeout', 'soon', '--json'],
       ['test', 'web', '--timeout', '-2', '--json'],
+      ['test', 'web', '--timeout', '', '--json'],
+      ['copy', 'web', '--timeout', '', '--json'],
+      ['copy', 'web', '--timeout', '   ', '--json'],
       ['doctor', '--timeout', 'soon', '--json'],
       ['doctor', '--timeout', '-2', '--json'],
+      ['doctor', '--timeout', '', '--json'],
     ]) {
       const result = runCli(args, dbPath);
 

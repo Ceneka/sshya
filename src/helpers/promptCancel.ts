@@ -22,3 +22,28 @@ export const cancelPrompt = (): never => {
   process.stderr.write('\nCancelled by user.\n');
   process.exit(PROMPT_CANCELLED_EXIT_CODE);
 };
+
+/**
+ * Ask the optional "test now?" question after the connection was already
+ * saved. Cancelling here (Ctrl+C / Esc) is not a command failure: the mutation
+ * is done, so it simply means "do not test".
+ */
+export const confirmPostSaveTest = async (message: string): Promise<boolean> => {
+  try {
+    const { prompt } = await import('../lib/prompts');
+    const answers = await prompt([
+      {
+        type: 'confirm',
+        name: 'test',
+        message,
+        default: true,
+      },
+    ]);
+    return answers.test === true;
+  } catch (error) {
+    if (isPromptCancellation(error)) {
+      return false;
+    }
+    throw error;
+  }
+};

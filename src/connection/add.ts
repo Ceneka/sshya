@@ -1,6 +1,6 @@
 import chalk from '../lib/color';
 import { getConnectionByAlias, upsertConnection, type Connection } from '../database';
-import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
+import { cancelPrompt, confirmPostSaveTest, isPromptCancellation } from '../helpers/promptCancel';
 import { errorKindOf, jsonEnabled, printJson } from '../output';
 import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
 import { isStoreError } from '../storeError';
@@ -163,16 +163,7 @@ export async function addConnectionPrompt(
         return;
       }
 
-      const { test } = await prompt([
-        {
-          type: 'confirm',
-          name: 'test',
-          message: 'Do you want to test the new connection now?',
-          default: true,
-        },
-      ]);
-
-      if (test) {
+      if (await confirmPostSaveTest('Do you want to test the new connection now?')) {
         const result = await runPostSaveTest(saved.connection, json);
         if (!result.ok) {
           process.exitCode = 1;

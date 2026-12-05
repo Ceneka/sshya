@@ -79,11 +79,17 @@ const parseTruncateMode = (value: string): CaptureMode => {
  * through to "no timeout" on a typo would silently disable that safety net.
  */
 const parseTimeoutSeconds = (value: string): string => {
-  const seconds = Number(value);
+  const trimmed = value.trim();
+  // Number('') is 0: an empty value must be rejected instead of silently
+  // disabling the timeout.
+  if (!trimmed) {
+    throw new InvalidArgumentError('Expected a non-negative number of seconds (0 disables the timeout).');
+  }
+  const seconds = Number(trimmed);
   if (!Number.isFinite(seconds) || seconds < 0) {
     throw new InvalidArgumentError('Expected a non-negative number of seconds (0 disables the timeout).');
   }
-  return value;
+  return trimmed;
 };
 
 const resolveHostKeyChecking = async (options: {
