@@ -50,9 +50,16 @@ describe('buildSshArgs', () => {
     expect(args.some(arg => arg.startsWith('ControlMaster='))).toBe(false);
   });
 
+  test('non-interactive tty requests force a pseudo-terminal with -tt', () => {
+    const args = buildSshArgs(connection, { tty: true });
+    expect(args).toContain('-tt');
+    expect(args).not.toContain('-t');
+  });
+
   test('interactive sessions allocate a TTY and skip pooling', () => {
     const args = buildInteractiveSshArgs({ ...connection, remote_path: '/srv/app' });
     expect(args).toContain('-t');
+    expect(args).not.toContain('-tt');
     expect(args.some(arg => arg.startsWith('ControlMaster='))).toBe(false);
     expect(args.at(-1)).toBe('cd /srv/app && exec "$SHELL" -l');
   });

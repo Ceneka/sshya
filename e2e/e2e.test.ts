@@ -1111,19 +1111,22 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
         expect(runAllowed.data.ok).toBe(true);
         expect(runAllowed.data.stdout).toBe('readonly-run\n');
 
-        const cleared = await callToolJson<{ ok: boolean; connection: { readonly?: boolean } }>(
+        // MCP cannot clear readonly: that would be an easy bypass.
+        const cleared = await callToolJson<{ ok: boolean; errorKind: string; hint?: string }>(
           session.client,
           'update_connection',
           { alias: 'ro', readonly: false },
         );
-        expect(cleared.isError).toBe(false);
-        expect(cleared.data.connection.readonly).toBeUndefined();
+        expect(cleared.isError).toBe(true);
+        expect(cleared.data.errorKind).toBe('connection_readonly');
+        expect(cleared.data.hint).toContain('sshya update');
 
-        const writeAfterClear = await callToolJson<{ ok: boolean }>(session.client, 'write_remote_file', {
+        const writeAfterClear = await callToolJson<{ ok: boolean; errorKind: string }>(session.client, 'write_remote_file', {
           alias: 'ro', path: path.join(mcpIsolation.remoteDir, 'mcp', 'allowed.txt'), content: 'ok',
         });
-        expect(writeAfterClear.isError).toBe(false);
-        expect(writeAfterClear.data.ok).toBe(true);
+        expect(writeAfterClear.isError).toBe(true);
+        expect(writeAfterClear.data.errorKind).toBe('connection_readonly');
+        expect(fs.existsSync(path.join(mcpIsolation.remoteDir, 'mcp', 'allowed.txt'))).toBe(false);
 
         expect(session.stderr()).toBe('');
       } finally {

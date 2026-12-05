@@ -26,11 +26,32 @@ export interface SshOptionArgsOptions {
 }
 
 export interface SshArgsOptions extends SshOptionArgsOptions {
-  /** Allocate a TTY (`-t`). Agents should leave this off (`-T`). */
+  /**
+   * Allocate a TTY. Non-interactive callers get `-tt`, which forces OpenSSH to
+   * allocate one even when local stdin is not a terminal (the MCP server always
+   * pipes/ignores stdin). Agents should leave this off (`-T`).
+   */
   tty?: boolean;
+  /** Use `-t` instead of `-tt` (interactive login sessions with a real terminal). */
+  interactiveTty?: boolean;
   /** Include the stored port (`-p`). Defaults to true. */
   port?: boolean;
 }
+
+/**
+ * MCP host-key policy. An explicit caller flag wins; otherwise the operator's
+ * `SSHYA_HOST_KEY_CHECKING` applies, and the MCP default is first-contact trust.
+ * `false` must force `strict` even when the environment asks for `accept-new`.
+ */
+export const resolveMcpHostKeyChecking = (acceptNewHostKey?: boolean): HostKeyChecking => {
+  if (acceptNewHostKey === true) {
+    return 'accept-new';
+  }
+  if (acceptNewHostKey === false) {
+    return 'strict';
+  }
+  return envHostKeyChecking() ?? 'accept-new';
+};
 
 const envHostKeyChecking = (): HostKeyChecking | undefined => {
   const value = process.env.SSHYA_HOST_KEY_CHECKING?.trim().toLowerCase();
@@ -113,7 +134,7 @@ export const buildSshArgs = (connection: Connection, options: SshArgsOptions = {
     args.push('-p', String(connection.port));
   }
 
-  args.push(options.tty ? '-t' : '-T');
+  args.push(options.tty ? (options.interactiveTty ? '-t' : '-tt') : '-T');
   args.push(...buildSshOptionArgs(connection, options));
 
   args.push(`${connection.user}@${connection.host}`);
@@ -150,7 +171,7 @@ export const buildRemoteCommandLine = (
  * Arguments for a normal interactive login session (`sshya connect`).
  */
 export const buildInteractiveSshArgs = (connection: Connection): string[] => {
-  const args = buildSshArgs(connection, { tty: true, reuse: false });
+  const args = buildSshArgs(connection, { tty: true, interactiveTty: true, reuse: false });
   const remoteCommand = buildRemoteCommand({
     remotePath: connection.remote_path,
     postCommand: 'exec "$SHELL" -l',

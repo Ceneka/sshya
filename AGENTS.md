@@ -34,8 +34,9 @@
 - Commands: `link set [url] --token|--token-stdin --cf-client-id --cf-client-secret --ttl --[no-]authorize --no-sync` (same URL keeps token, CF secrets, key map, and `vaultKeys`), `link show`, `link key [id|name] [path] [--unset]` (lists stored keys with their servers, or maps one and syncs; always fetches `/api/ssh-keys`), `link revoke` (removes the device key from every server that has it and sets `authorizeKeys: false`), `link unset [--purge]` (default detaches linked entries into local ones), `sync`
 
 ### SSH argv (`src/helpers/ssh.ts`)
-- Single source of truth for `-i`, `-p`, `-t`/`-T`, `BatchMode`, `ConnectTimeout`, keepalives, host-key policy, ControlMaster, and `cd <remote_path> && <command>`
-- `buildSshArgs()` for non-interactive/agent use, `buildInteractiveSshArgs()` for a login shell
+- Single source of truth for `-i`, `-p`, `-t`/`-tt`/`-T`, `BatchMode`, `ConnectTimeout`, keepalives, host-key policy, ControlMaster, and `cd <remote_path> && <command>`
+- `buildSshArgs()` for non-interactive/agent use (`tty: true` emits `-tt`, which forces a pseudo-terminal even when stdin is not a terminal); `buildInteractiveSshArgs()` for a login shell keeps plain `-t`
+- `resolveMcpHostKeyChecking()` is the MCP tri-state: `acceptNewHostKey: true` → `accept-new`, `false` → `strict`, omitted → `SSHYA_HOST_KEY_CHECKING` if set, otherwise `accept-new`
 - `buildSshOptionArgs()` is shared with scp (which uses `-P` for the port)
 
 ### Connection pool (`src/helpers/control.ts`, `src/connection/pool.ts`)
@@ -64,7 +65,7 @@
 - `doctor [--probe]`: Checks ssh/scp, keys, agent, DB, pool, and optionally every alias
 - `fzf`: In-process fzf picker that connects to the selected alias
 - `s`: Shortcut entrypoint that always runs `connect` (interactive picker or alias)
-- `mcp`: Starts the stdio MCP server (`--aliases a,b`, `--read-only`, `--feedback`)
+- `mcp`: Starts the stdio MCP server (`--aliases a,b`, `--read-only`, `--lock-store`, `--feedback`)
 - `reports [list|show|open|export|clear]`: Review agent problem reports from `--feedback` (`src/connection/reports.ts`)
 - `link set|show|unset` / `sync`: lazybackup link (see above)
 
@@ -87,16 +88,18 @@
 - `createMcpServer(options?)` is reusable for tests; `runMcpServer()` starts stdio
 - Tools: `list_connections`, `get_connection`, `add_connection`, `update_connection`, `remove_connection`, `test_connection`, `run_command`, `run_on_many`, `read_remote_file`, `replace_in_remote_file`, `grep_remote`, `stat_remote`, `write_remote_file`, `copy_file`, `print_ssh_command`, `import_connections`
 - Resources: `sshya://connections` (JSON store) and `sshya://guide` (agent conventions, compact-response details, and the active policy)
-- Responses are compact and minified: `ok()` uses `JSON.stringify` and `compactRunResult()` omits echoed input (`command`, `remoteCommand`, `target`, `cwd`), empty streams, zero counters, and false flags while always keeping `ok`, `exitCode`, and failure `errorKind`/`hint`. `run_command`/`run_on_many` accept `verbose: true` for the full shape.
-- `list_connections` and `sshya://connections` return only `alias`, `target` (`user@host[:port]`), and non-empty `keyPath`/`remotePath`/`readonly`/`linked`, sorted by `lastUsed` desc. `get_connection`/`print_ssh_command` keep the full detail and ssh argv.
-- `run_on_many` supports `only: 'all' | 'failures'`, `match` (regex; matching stdout lines only), and `stdin`/`tty`/`reuse` parity with `run_command`; the summary `{total, succeeded, failed}` always covers every requested host.
-- Errors are actionable: unknown aliases return `errorKind: 'alias_not_found'` plus up to three `suggestions`; sudo failures classify as `tty` (`tty: true` / `sudo -n`) or `sudo_password` (NOPASSWD / `sudo -n`). Every `failResult` carries an `errorKind`.
-- MCP defaults: `acceptNewHostKey=true` (TOFU), `reuse=true`, output capped at 8 KiB stdout + 4 KiB stderr (`headtail`), `cwd=true`. Keep tool descriptions to one short sentence and param descriptions to a few words; put details in `sshya://guide` so `tools/list` stays under ~1,800 tokens.
-- Guardrails: `--aliases`/`SSHYA_MCP_ALLOW` allowlist (simple `*`/`?` globs) makes alias-target tools refuse with `errorKind: 'alias_not_allowed'`, filters list/resource output, and constrains add/import. An allowlist that parses to zero patterns (for example `--aliases ,`) denies every alias instead of failing open.
+- Responses are compact and minified: `ok()` uses `JSON.stringify` and `compactRunResult()` omits echoed input (`command`, `remoteCommand`, `target`, `cwd`), empty streams, zero counters, and false flags while always keeping `ok`, `exitCode`, and failure `errorKind`/`hint`. Timed-out results add `timedOut: true`, `remoteMayStillRun: true`, and a hint saying only local waiting stopped. `run_command`/`run_on_many` accept `verbose: true` for the full shape.
+- Input schemas are `z.object(...).strict()` (`additionalProperties: false`): unknown keys fail with an InvalidParams error instead of silently applying defaults. `import_connections.connections[]` stays permissive so exported `id`/`lastUsed`/`link` fields are accepted. The deprecated MCP `tail` parameter was removed; use `truncate: 'tail'` (the CLI keeps `--tail`).
+- `list_connections` and `sshya://connections` return only `alias`, `target` (`user@host[:port]`), and non-empty `keyPath`/`remotePath`/`readonly`/`linked`, sorted by `lastUsed` desc. `get_connection`/`print_ssh_command` keep the full detail and ssh argv. Mutations and link syncs send `notifications/resources/list_changed` and `notifications/resources/updated` for `sshya://connections`.
+- `run_on_many` supports `only: 'all' | 'failures'`, `match` (regex; matching stdout lines only), and `stdin`/`tty`/`reuse` parity with `run_command`; duplicate aliases are deduplicated and reported as `summary.requested`/`summary.duplicates`; the summary `{total, succeeded, failed}` always covers every unique host. Failed hosts are never hidden by filters. With `match`, a truncated stdout that produced no match carries `matchMayHaveMissed: true`. Default concurrency is `min(8, hosts)` and `ConnectTimeout = min(10, max(1, ceil(timeoutMs/1000)))`.
+- Errors are actionable: unknown aliases return `errorKind: 'alias_not_found'` plus up to three `suggestions`; a duplicate `add_connection` returns `already_exists`; sudo failures classify as `tty` (`tty: true` / `sudo -n`) or `sudo_password` (NOPASSWD / `sudo -n`). Every `failResult` carries an `errorKind`.
+- MCP defaults: `acceptNewHostKey` omitted → `SSHYA_HOST_KEY_CHECKING` or TOFU, `reuse=true`, output capped at 8 KiB stdout + 4 KiB stderr (`headtail`), `cwd=true`. `run_command.maxOutputBytes` is capped at 1 MiB; `run_on_many` shares a 2 MiB aggregate budget (`min(requested, floor(2 MiB / hosts))` per host) so a reply stays below the SDK stdio buffer. Keep tool descriptions to one short sentence and param descriptions in `sshya://guide`; the default `tools/list` is a bit under 2.4k tokens (file-tool schemas dominate) and is enforced by a test.
+- Guardrails: `--aliases`/`SSHYA_MCP_ALLOW` allowlist (simple `*`/`?` globs) makes alias-target tools refuse with `errorKind: 'alias_not_allowed'`, filters list/resource output, and constrains add/import. Presence matters: `--aliases ""` or `SSHYA_MCP_ALLOW=""` is an empty allowlist and denies every alias (never fail open). The allowlist filters aliases, not hosts: without `--lock-store`, add/update can point an allowed alias at another host.
+- Guardrails: `--lock-store`/`SSHYA_MCP_LOCK_STORE=1` skips `add_connection`, `update_connection`, `remove_connection`, and `import_connections` while keeping remote execution and all file writes. Use it when the connection store must stay fixed but agents still deploy.
 - Feedback (`src/mcp/feedback.ts`, `src/feedback/store.ts`): opt-in via `--feedback`/`SSHYA_MCP_FEEDBACK=1`; nothing changes when off. `instrumentToolCalls()` wraps `server.registerTool` before tools are registered and keeps the last 20 calls (tool, ms, reply bytes, `isError`/`errorKind`, `truncated`; never arguments or output). Replies at or above `SSHYA_MCP_LARGE_RESPONSE` (16 KiB) get an extra `sshya note` text item. `report_issue` appends a report to `reports.jsonl` (0600) next to the store; `sshya reports open` only builds a prefilled GitHub issue URL from `pkg.bugs.url`, so nothing leaves the machine without the user
 - Guardrails: `--read-only`/`SSHYA_MCP_READ_ONLY=1` skips `add_connection`, `update_connection`, `remove_connection`, `import_connections`, `write_remote_file`, and `replace_in_remote_file`, and restricts `copy_file` to downloads. `run_command`/`run_on_many` stay because they are arbitrary remote execution, and the read-only file tools (`read_remote_file`, `grep_remote`, `stat_remote`) stay because they only read; read-only guards the sshya store against MCP mutations and the remote host against uploads, but `copy_file` downloads still write local files at the caller-chosen path
 - Guardrails: `copy`/`copy_file` refuse local operands that scp would interpret as remote (`host:path`) or that start with `-` (`errorKind: 'invalid-path'`), so a read-only download cannot become an upload to another host
-- Connections with `readonly: true` refuse `replace_in_remote_file`, `write_remote_file`, and `copy_file` uploads (`errorKind: 'connection_readonly'`); `run_command` is not restricted by the flag
+- Connections with `readonly: true` refuse `replace_in_remote_file`, `write_remote_file`, and `copy_file` uploads (`errorKind: 'connection_readonly'`); `run_command` is not restricted by the flag. The flag is sticky from MCP: `update_connection {readonly:false}`, `add_connection {overwrite:true, readonly:false}`, `import_connections` and `remove_connection` are refused with a hint to use the CLI
 - The active policy is exposed in server instructions and `sshya://guide`
 - Never call `process.exit` from a tool; return `{ ok, error }` with `isError` instead
 - Never `console.log` in the MCP process (stdout is the protocol channel)
@@ -124,7 +127,7 @@
 - `run`/`test` default to `BatchMode=yes`, `-T`, and a connect timeout
 - Timeout values are clamped to the `setTimeout` maximum (2^31-1 ms), and `run --timeout` rejects non-numeric/negative values instead of silently disabling the default
 - Timeout exit code is `124`; otherwise SSH's exit code is passed through
-- Always includes `-t` for interactive sessions (required for a proper pseudo-terminal)
+- Interactive sessions always include `-t` (required for a proper pseudo-terminal); non-interactive `tty: true` uses `-tt` so it works with piped/ignored stdin
 - Timeouts kill the whole ssh process group (including helpers) and resolve even if pipes stay open
 - Output is captured through `ByteCapture`; JSON callers never get an unbounded stdout/stderr
 - Import validates every entry with zod before writing; `--strategy error` refuses to write partially
