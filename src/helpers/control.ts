@@ -38,8 +38,13 @@ export const getControlDir = (): string => {
 export const ensureControlDir = (): string | undefined => {
   const dir = getControlDir();
   try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
+    // `recursive: true` returns the first path it created, or undefined when the
+    // directory already existed. Never chmod on the common hot path; only fix
+    // the mode after creating it (umask) or when it is already loosened.
+    const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (created !== undefined || (fs.statSync(dir).mode & 0o777) !== 0o700) {
+      fs.chmodSync(dir, 0o700);
+    }
     return dir;
   } catch {
     return undefined;

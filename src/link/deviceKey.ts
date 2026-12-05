@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { getDbPath } from '../database';
+import { getDbPath } from '../dbPath';
 
 /**
  * This machine's own SSH key for linked servers. lazybackup never exports the

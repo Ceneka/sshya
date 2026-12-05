@@ -1,21 +1,9 @@
 import fs from 'fs';
-import os from 'os';
-import path from 'path';
+import { expandHomePath, getDbDir, getDbPath } from './dbPath';
 
-const DEFAULT_DB_FILE = path.join(os.homedir(), '.sshya', 'sshm.json');
-
-/**
- * Resolve the database file path.
- *
- * `SSHYA_DB` lets agents and tests point at an isolated store without touching
- * the user's real `~/.sshya/sshm.json`.
- */
-export const getDbPath = (): string => {
-  const override = process.env.SSHYA_DB?.trim();
-  return override ? path.resolve(override) : DEFAULT_DB_FILE;
-};
-
-const getDbDir = (): string => path.dirname(getDbPath());
+// Re-exported so existing `import { getDbPath } from '../database'` callers keep
+// working; startup-sensitive callers should import `./dbPath` directly.
+export { expandHomePath, getDbPath } from './dbPath';
 
 export interface Connection {
   id: number;
@@ -94,28 +82,6 @@ const normalizeOptionalString = (value?: string | number | null): string | undef
   }
   const trimmed = String(value).trim();
   return trimmed.length > 0 ? trimmed : undefined;
-};
-
-// Cache home directory for performance
-let homeDirCache: string | null = null;
-
-export const expandHomePath = (input?: string): string | undefined => {
-  if (!input) {
-    return undefined;
-  }
-
-  // Cache home directory
-  if (!homeDirCache) {
-    homeDirCache = os.homedir();
-  }
-
-  if (input === '~') {
-    return homeDirCache;
-  }
-  if (input.startsWith('~/')) {
-    return path.join(homeDirCache, input.slice(2));
-  }
-  return input;
 };
 
 const normalizeConnection = (connection: Connection): Connection => {
@@ -198,6 +164,14 @@ const writeDB = (data: Connection[]) => {
   cacheSize = stat?.size ?? -1;
 };
 
+/**
+ * Create the store and normalize legacy data on disk.
+ *
+ * The CLI entry no longer calls this: `readDB()` tolerates a missing file,
+ * `writeDB()` creates the directory, and normalization already happens in
+ * memory on read, so the next write persists it. This stays for long-lived
+ * entrypoints (the MCP server) and for explicit setup/tests.
+ */
 export const initDB = () => {
   const dbDir = getDbDir();
   // Create base directory if it doesn't exist

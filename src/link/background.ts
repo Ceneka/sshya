@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
-import { getDbPath } from '../database';
+import { getDbPath } from '../dbPath';
 
 /**
  * Detached auto-sync for the CLI.

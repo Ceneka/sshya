@@ -3,9 +3,8 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
-import { initDB } from './src/database';
 import { enableEscapeExit } from './src/helpers/escExit';
-import { autoSyncForCli } from './src/link/commands';
+import { linkConfigured } from './src/link/configured';
 
 /**
  * The sibling main CLI entry (`index.ts` in dev, `dist/index.js` once built),
@@ -42,7 +41,10 @@ if (arg === '-h' || arg === '--help') {
   process.exit(0);
 }
 
-initDB();
-await autoSyncForCli(false, { entryPath: resolveMainEntry() });
+// Cheap gate: an unlinked store must not load the link/sync module graph.
+if (linkConfigured()) {
+  const { autoSyncForCli } = await import('./src/link/autoSync');
+  await autoSyncForCli(false, { entryPath: resolveMainEntry() });
+}
 
 await connectConnectionPrompt(arg);
