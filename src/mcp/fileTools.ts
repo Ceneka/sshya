@@ -23,6 +23,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
 import { quoteRemotePath, quoteShellArg } from '../helpers/shell';
+import { resolveMcpHostKeyChecking } from '../helpers/ssh';
 import type { McpPolicy } from './policy';
 
 type ToolResult = {
@@ -269,8 +270,8 @@ const runRemote = (
     maxOutputBytes: options.maxOutputBytes,
     captureStdoutBytes: options.captureStdoutBytes,
     reuse: true,
-    // MCP defaults to first-contact trust (TOFU), like the other tools.
-    hostKeyChecking: 'accept-new',
+    // MCP defaults to first-contact trust (TOFU) unless the operator set a stricter env policy.
+    hostKeyChecking: resolveMcpHostKeyChecking(),
     stdin: options.stdin,
   });
 };

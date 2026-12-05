@@ -1,10 +1,12 @@
 /**
  * Policy resolution for the MCP server.
  *
- * Two independent guardrails are supported:
+ * Three independent guardrails are supported:
  * - an alias allowlist (`--aliases`, `SSHYA_MCP_ALLOW`) with simple `*`/`?` globs
  * - a read-only mode (`--read-only`, `SSHYA_MCP_READ_ONLY`) that removes tools
  *   which mutate the store or write files
+ * - a store lock (`--lock-store`, `SSHYA_MCP_LOCK_STORE`) that only removes
+ *   store-mutation tools: remote execution and remote file writes stay
  *
  * The policy is intentionally small and synchronous: tools ask it about one
  * alias at a time, and resources use it to filter the store.
@@ -12,11 +14,14 @@
 export interface McpPolicyOptions {
   /**
    * Alias allowlist. Accepts a comma-separated string or an array of patterns.
-   * Unset or empty means every stored alias is allowed.
+   * Omitted means every stored alias is allowed; present but empty (for
+   * example `--aliases ""`) denies every alias.
    */
   aliases?: string | readonly string[];
   /** Remove mutating tools and refuse file uploads. */
   readOnly?: boolean;
+  /** Remove add/update/remove/import but keep remote execution and file writes. */
+  lockStore?: boolean;
   /** Opt-in `report_issue` tool, call metadata, and large-reply notes. */
   feedback?: boolean;
 }
@@ -25,6 +30,8 @@ export interface McpPolicy {
   /** Patterns as configured, e.g. `['web', 'stg-*']`. */
   readonly aliasPatterns: readonly string[];
   readonly readOnly: boolean;
+  /** Store mutations are disabled; remote execution and file writes are not. */
+  readonly lockStore: boolean;
   /** Opt-in agent feedback (`report_issue`). */
   readonly feedback: boolean;
   /** True when at least one alias pattern was configured. */
@@ -72,6 +79,7 @@ export const createMcpPolicy = (options: McpPolicyOptions = {}): McpPolicy => {
   const hasAliasAllowlist = options.aliases !== undefined;
   const matchers = aliasPatterns.map(aliasPatternToRegExp);
   const readOnly = options.readOnly === true;
+  const lockStore = options.lockStore === true;
   const feedback = options.feedback === true;
 
   const allowedAliasesLabel = (): string => {
@@ -84,6 +92,7 @@ export const createMcpPolicy = (options: McpPolicyOptions = {}): McpPolicy => {
   return {
     aliasPatterns,
     readOnly,
+    lockStore,
     feedback,
     hasAliasAllowlist,
     isAliasAllowed(alias: string): boolean {
@@ -95,7 +104,8 @@ export const createMcpPolicy = (options: McpPolicyOptions = {}): McpPolicy => {
     },
     allowedAliasesLabel,
     inlineSummary(): string {
-      return `Allowed aliases: ${allowedAliasesLabel()}. Read-only: ${readOnly ? 'yes' : 'no'}.`;
+      return `Allowed aliases: ${allowedAliasesLabel()}. Read-only: ${readOnly ? 'yes' : 'no'}.`
+        + (lockStore ? ' Store mutations: locked.' : '');
     },
   };
 };
@@ -105,18 +115,19 @@ export const envFlagEnabled = (value?: string): boolean =>
 
 /**
  * Resolve the active policy. Explicit options win over environment variables;
- * omitted options fall back to `SSHYA_MCP_ALLOW`, `SSHYA_MCP_READ_ONLY`, and
- * `SSHYA_MCP_FEEDBACK`.
+ * omitted options fall back to `SSHYA_MCP_ALLOW`, `SSHYA_MCP_READ_ONLY`,
+ * `SSHYA_MCP_LOCK_STORE`, and `SSHYA_MCP_FEEDBACK`.
+ *
+ * Presence matters for the allowlist: `SSHYA_MCP_ALLOW=""` is a configured
+ * allowlist with zero patterns, so it denies every alias instead of exposing
+ * the whole store.
  */
 export const resolveMcpPolicy = (options: McpPolicyOptions = {}): McpPolicy => {
-  const envAllowlist = process.env.SSHYA_MCP_ALLOW?.trim();
-  const aliases = options.aliases !== undefined
-    ? options.aliases
-    : envAllowlist
-      ? process.env.SSHYA_MCP_ALLOW
-      : undefined;
+  const envAllowlist = process.env.SSHYA_MCP_ALLOW;
+  const aliases = options.aliases !== undefined ? options.aliases : envAllowlist;
   const readOnly = options.readOnly ?? envFlagEnabled(process.env.SSHYA_MCP_READ_ONLY);
+  const lockStore = options.lockStore ?? envFlagEnabled(process.env.SSHYA_MCP_LOCK_STORE);
   const feedback = options.feedback ?? envFlagEnabled(process.env.SSHYA_MCP_FEEDBACK);
 
-  return createMcpPolicy({ aliases, readOnly, feedback });
+  return createMcpPolicy({ aliases, readOnly, lockStore, feedback });
 };

@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { ZodRawShape } from 'zod';
 import path from 'path';
 import pkg from '../../package.json' with { type: 'json' };
 import {
@@ -13,7 +14,13 @@ import {
   upsertConnection,
   type Connection,
 } from '../database';
-import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand, quoteRemotePath } from '../helpers/ssh';
+import {
+  buildInteractiveSshArgs,
+  buildSshArgs,
+  formatShellCommand,
+  quoteRemotePath,
+  resolveMcpHostKeyChecking,
+} from '../helpers/ssh';
 import { findAliasSuggestions } from '../helpers/selectAlias';
 import { DEFAULT_COPY_TIMEOUT_MS, executeCopy } from '../connection/copy';
 import { executeSshCommand, type RunResult } from '../connection/run';
@@ -69,7 +76,7 @@ const readonlyConnectionDenial = (alias: string, action: string): ToolResult =>
   );
 
 const READ_ONLY_NOTE = [
-  'Read-only mode removes store-mutating tools, refuses write_remote_file, and restricts copy_file to downloads.',
+  'Read-only mode removes store-mutating tools, refuses replace_in_remote_file and write_remote_file, and restricts copy_file to downloads.',
   'run_command and run_on_many remain because they are arbitrary remote execution, and copy_file downloads still write local files at the caller-chosen path.',
   'It therefore guards the sshya store against MCP mutations and the remote host against uploads; it does not sandbox the remote host or the local filesystem.',
 ].join(' ');
@@ -77,6 +84,21 @@ const READ_ONLY_NOTE = [
 /** Agent defaults: one call must not cost more context than the whole tool list. */
 const MCP_DEFAULT_STDOUT_BYTES = 8 * 1024;
 const MCP_DEFAULT_STDERR_BYTES = 4 * 1024;
+/** A single tool reply must stay well below the SDK stdio frame limit (~10 MiB). */
+const MCP_MAX_RUN_OUTPUT_BYTES = 1024 * 1024;
+/** run_on_many spreads this aggregate budget across all hosts. */
+const MCP_MAX_FLEET_OUTPUT_BYTES = 2 * 1024 * 1024;
+const MCP_DEFAULT_CONCURRENCY = 8;
+
+/** Tell clients that cache sshya://connections that the store changed. */
+const notifyConnectionsChanged = (server: McpServer): void => {
+  try {
+    server.sendResourceListChanged();
+    void server.server.sendResourceUpdated({ uri: 'sshya://connections' }).catch(() => {});
+  } catch {
+    // Notifications are best-effort; a disconnected client must not fail the tool.
+  }
+};
 
 /** Fuzzy candidates are hints only: never execute against a suggestion. */
 const aliasSuggestions = async (policy: McpPolicy, alias: string): Promise<string[]> =>
@@ -117,6 +139,16 @@ type RunLike = {
   signal?: NodeJS.Signals | null;
   reused?: boolean;
   truncation?: string;
+  matchMayHaveMissed?: boolean;
+};
+
+/** A timeout only stops waiting locally; the remote command is not aborted. */
+const timeoutHint = (hint: string | undefined): string => {
+  const caveat = 'sshya stopped waiting locally; the remote command may still be running.';
+  // errors.ts still says "aborted by sshya"; MCP must not claim the remote work
+  // stopped, so drop that sentence and keep the actionable remainder.
+  const rest = hint?.replace(/The command was aborted by sshya[^.]*\.\s*/i, '').trim();
+  return rest ? `${caveat} ${rest}` : caveat;
 };
 
 /**
@@ -130,7 +162,9 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
   if (result.exitCode !== undefined) out.exitCode = result.exitCode;
   if (result.error !== undefined) out.error = result.error;
   if (result.errorKind !== undefined) out.errorKind = result.errorKind;
-  if (result.hint !== undefined) out.hint = result.hint;
+  if (result.hint !== undefined) {
+    out.hint = result.timedOut === true ? timeoutHint(result.hint) : result.hint;
+  }
   if (result.suggestions !== undefined && result.suggestions.length > 0) out.suggestions = result.suggestions;
 
   if (typeof result.stdout === 'string' && result.stdout.length > 0) out.stdout = result.stdout;
@@ -138,6 +172,7 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
 
   if (result.timedOut === true) {
     out.timedOut = true;
+    out.remoteMayStillRun = true;
     if (result.timeoutMs !== undefined && result.timeoutMs !== null) out.timeoutMs = result.timeoutMs;
   }
   if (result.signal !== undefined && result.signal !== null) out.signal = result.signal;
@@ -160,11 +195,19 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
 
   if (result.truncation !== undefined) out.truncation = result.truncation;
   if (result.reused === true) out.reused = true;
+  if (result.matchMayHaveMissed === true) out.matchMayHaveMissed = true;
   return out;
 };
 
 const compactRun = (result: RunResult, verbose: boolean): Record<string, unknown> =>
-  verbose ? (result as unknown as Record<string, unknown>) : compactRunResult(result);
+  verbose
+    ? {
+      ...result,
+      ...(result.timedOut
+        ? { hint: timeoutHint(result.hint), remoteMayStillRun: true }
+        : {}),
+    }
+    : compactRunResult(result);
 
 const sortByLastUsed = (a: Connection, b: Connection): number =>
   (b.lastUsed ?? 0) - (a.lastUsed ?? 0);
@@ -198,21 +241,31 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   // Zod is evaluated only for the MCP server (and lazily on first use here),
   // never for the ordinary CLI commands.
   const { z } = await import('zod');
+  // Strict objects reject unknown arguments instead of silently applying the
+  // default (a typo in timeoutMs/acceptNewHostKey used to go unnoticed).
+  const strict = <T extends ZodRawShape>(shape: T) => z.object(shape).strict();
+
   server.registerTool(
     'list_connections',
     {
       description: 'List stored connections.',
-      inputSchema: {},
+      inputSchema: strict({}),
       annotations: { readOnlyHint: true },
     },
     async () => {
       // The server is long-lived: after the first sync, refresh in-process
       // without making an agent wait on the network. The 60 s timer does the
       // same thing; a never-synced store still waits so the first list is full.
-      if (readLinkState().lastSyncAt) {
-        void autoSync();
+      const lastSyncAt = readLinkState().lastSyncAt;
+      if (lastSyncAt) {
+        void autoSync().then(() => {
+          if (readLinkState().lastSyncAt !== lastSyncAt) {
+            notifyConnectionsChanged(server);
+          }
+        });
       } else {
         await autoSync();
+        notifyConnectionsChanged(server);
       }
       return ok(listAllowedConnections(policy).map(serializeConnectionSummary));
     },
@@ -221,8 +274,8 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   server.registerTool(
     'get_connection',
     {
-      description: 'Get one connection and its ssh commands.',
-      inputSchema: { alias: z.string().min(1) },
+      description: 'Get one connection.',
+      inputSchema: strict({ alias: z.string() }),
       annotations: { readOnlyHint: true },
     },
     async ({ alias }) => {
@@ -237,13 +290,13 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
     },
   );
 
-  if (!policy.readOnly) {
+  if (!policy.readOnly && !policy.lockStore) {
     server.registerTool(
       'add_connection',
       {
-        description: 'Add a connection; overwrite replaces.',
-        inputSchema: {
-          alias: z.string().min(1),
+        description: 'Add a connection.',
+        inputSchema: strict({
+          alias: z.string(),
           user: z.string().min(1),
           host: z.string().min(1),
           port: z.union([z.string(), z.number()]).optional(),
@@ -251,11 +304,29 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           remotePath: z.string().optional(),
           readonly: z.boolean().optional(),
           overwrite: z.boolean().optional(),
-        },
+        }),
       },
       async ({ alias, user, host, port, keyPath, remotePath, readonly, overwrite }) => {
         if (!policy.isAliasAllowed(alias)) {
           return aliasDenial(policy, alias);
+        }
+
+        const existing = getConnectionByAlias(alias);
+        if (existing && overwrite !== true) {
+          return ok({
+            ok: false,
+            errorKind: 'already_exists',
+            error: `Connection "${alias}" already exists.`,
+            hint: 'Pass overwrite: true to replace it, or use update_connection.',
+          }, true);
+        }
+        if (existing?.readonly === true && readonly === false) {
+          return ok({
+            ok: false,
+            errorKind: 'connection_readonly',
+            error: `Connection "${alias}" is marked readonly; MCP cannot clear the flag.`,
+            hint: 'Change it with the sshya CLI (sshya update).',
+          }, true);
         }
 
         const connectionSchema = await loadConnectionSchema();
@@ -283,6 +354,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             remote_path: parsed.data.remote_path,
             readonly: parsed.data.readonly,
           }, overwrite === true);
+          notifyConnectionsChanged(server);
           return ok({ ok: true, created: !existed, connection: serializeConnection(connection) });
         } catch (err) {
           return storeFailure(err);
@@ -293,9 +365,9 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
     server.registerTool(
       'update_connection',
       {
-        description: 'Update connection fields.',
-        inputSchema: {
-          alias: z.string().min(1),
+        description: 'Update a connection.',
+        inputSchema: strict({
+          alias: z.string(),
           user: z.string().optional(),
           host: z.string().optional(),
           port: z.union([z.string(), z.number()]).optional(),
@@ -303,7 +375,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           remotePath: z.string().optional(),
           readonly: z.boolean().optional(),
           newAlias: z.string().optional(),
-        },
+        }),
       },
       async ({ alias, user, host, port, keyPath, remotePath, readonly, newAlias }) => {
         if (!policy.isAliasAllowed(alias)) {
@@ -316,6 +388,14 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         const existing = getConnectionByAlias(alias);
         if (!existing) {
           return await aliasNotFound(policy, alias);
+        }
+        if (existing.readonly === true && readonly === false) {
+          return ok({
+            ok: false,
+            errorKind: 'connection_readonly',
+            error: `Connection "${alias}" is marked readonly; MCP cannot clear the flag.`,
+            hint: 'Change it with the sshya CLI (sshya update).',
+          }, true);
         }
 
         const merged = {
@@ -346,6 +426,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             parsed.data.readonly,
           );
           const connection = getConnectionByAlias(parsed.data.alias);
+          notifyConnectionsChanged(server);
           return ok({ ok: true, connection: connection ? serializeConnection(connection) : undefined });
         } catch (err) {
           return storeFailure(err);
@@ -357,7 +438,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       'remove_connection',
       {
         description: 'Delete a connection.',
-        inputSchema: { alias: z.string().min(1) },
+        inputSchema: strict({ alias: z.string() }),
         annotations: { destructiveHint: true },
       },
       async ({ alias }) => {
@@ -368,11 +449,20 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         if (!existing) {
           return await aliasNotFound(policy, alias);
         }
+        if (existing.readonly === true) {
+          return ok({
+            ok: false,
+            errorKind: 'connection_readonly',
+            error: `Connection "${alias}" is marked readonly; MCP cannot remove it.`,
+            hint: 'Remove it with the sshya CLI (sshya remove).',
+          }, true);
+        }
         try {
           removeConnection(alias);
         } catch (err) {
           return storeFailure(err);
         }
+        notifyConnectionsChanged(server);
         return ok({ ok: true, removed: existing });
       },
     );
@@ -381,13 +471,13 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   server.registerTool(
     'test_connection',
     {
-      description: 'Check SSH connectivity.',
-      inputSchema: {
-        alias: z.string().min(1),
-        timeoutMs: z.number().int().positive().optional(),
+      description: 'Test SSH connectivity.',
+      inputSchema: strict({
+        alias: z.string(),
+        timeoutMs: z.number().positive().optional(),
         reuse: z.boolean().optional(),
         acceptNewHostKey: z.boolean().optional(),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async ({ alias, timeoutMs, reuse, acceptNewHostKey }) => {
@@ -401,7 +491,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       const result = await testConnection(connection, {
         timeoutMs: timeoutMs ?? 5000,
         reuse: reuse !== false,
-        hostKeyChecking: acceptNewHostKey === false ? undefined : 'accept-new',
+        hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
       });
       return ok(compactRunResult(result), !result.ok);
     },
@@ -410,23 +500,22 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   server.registerTool(
     'run_command',
     {
-      description: 'Run a non-interactive SSH command.',
-      inputSchema: {
-        alias: z.string().min(1),
+      description: 'Run an SSH command.',
+      inputSchema: strict({
+        alias: z.string(),
         command: z.string().min(1),
         cwd: z.boolean().optional(),
         tty: z.boolean().optional(),
-        timeoutMs: z.number().int().positive().optional(),
-        maxOutputBytes: z.number().int().positive().max(4 * 1024 * 1024).optional().describe('stdout cap (default 8192)'),
-        truncate: z.enum(['head', 'tail', 'headtail']).optional().describe('Which part survives (default headtail)'),
-        tail: z.boolean().optional().describe('Deprecated: truncate="tail"'),
+        timeoutMs: z.number().positive().optional(),
+        maxOutputBytes: z.number().positive().optional(),
+        truncate: z.enum(['head', 'tail', 'headtail']).optional(),
         reuse: z.boolean().optional(),
         acceptNewHostKey: z.boolean().optional(),
-        stdin: z.string().max(2 * 1024 * 1024).optional().describe('Remote stdin data'),
-        verbose: z.boolean().optional().describe('Full result shape'),
-      },
+        stdin: z.string().max(2 * 1024 * 1024).optional(),
+        verbose: z.boolean().optional(),
+      }),
     },
-    async ({ alias, command, cwd, tty, timeoutMs, maxOutputBytes, truncate, tail, reuse, acceptNewHostKey, stdin, verbose }) => {
+    async ({ alias, command, cwd, tty, timeoutMs, maxOutputBytes, truncate, reuse, acceptNewHostKey, stdin, verbose }) => {
       if (!policy.isAliasAllowed(alias)) {
         return aliasDenial(policy, alias);
       }
@@ -437,7 +526,10 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       }
 
       recordConnectionUsage(alias);
-      const stdoutMaxBytes = maxOutputBytes ?? MCP_DEFAULT_STDOUT_BYTES;
+      const stdoutMaxBytes = Math.max(1, Math.min(
+        Math.floor(maxOutputBytes ?? MCP_DEFAULT_STDOUT_BYTES),
+        MCP_MAX_RUN_OUTPUT_BYTES,
+      ));
       const result = await executeSshCommand(connection, command, {
         batchMode: true,
         tty: tty === true,
@@ -445,9 +537,9 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         timeoutMs: timeoutMs ?? 120000,
         maxOutputBytes: stdoutMaxBytes,
         stderrMaxOutputBytes: Math.min(stdoutMaxBytes, MCP_DEFAULT_STDERR_BYTES),
-        outputMode: truncate ?? (tail === true ? 'tail' : 'headtail'),
+        outputMode: truncate ?? 'headtail',
         reuse: reuse !== false,
-        hostKeyChecking: acceptNewHostKey === false ? undefined : 'accept-new',
+        hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
         stdin,
       });
 
@@ -458,25 +550,24 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   server.registerTool(
     'run_on_many',
     {
-      description: 'Run a command on several hosts.',
-      inputSchema: {
-        aliases: z.array(z.string().min(1)).min(1).max(50),
+      description: 'Run a command on many hosts.',
+      inputSchema: strict({
+        aliases: z.array(z.string()).min(1).max(50),
         command: z.string().min(1),
         cwd: z.boolean().optional(),
         tty: z.boolean().optional(),
-        timeoutMs: z.number().int().positive().optional(),
-        concurrency: z.number().int().min(1).max(16).optional().describe('Parallel hosts'),
-        maxOutputBytes: z.number().int().positive().max(4 * 1024 * 1024).optional().describe('stdout cap per host (default 8192)'),
-        truncate: z.enum(['head', 'tail', 'headtail']).optional().describe('Which part survives (default headtail)'),
-        tail: z.boolean().optional().describe('Deprecated: truncate="tail"'),
+        timeoutMs: z.number().positive().optional(),
+        concurrency: z.number().positive().optional(),
+        maxOutputBytes: z.number().positive().optional(),
+        truncate: z.enum(['head', 'tail', 'headtail']).optional(),
         reuse: z.boolean().optional(),
         acceptNewHostKey: z.boolean().optional(),
-        stdin: z.string().max(2 * 1024 * 1024).optional().describe('Remote stdin data'),
+        stdin: z.string().max(2 * 1024 * 1024).optional(),
         failFast: z.boolean().optional(),
-        only: z.enum(['all', 'failures']).optional().describe('all or failures'),
-        match: z.string().min(1).optional().describe('Regex on stdout lines'),
-        verbose: z.boolean().optional().describe('Full result shape'),
-      },
+        only: z.enum(['all', 'failures']).optional(),
+        match: z.string().min(1).optional(),
+        verbose: z.boolean().optional(),
+      }),
     },
     async ({
       aliases,
@@ -487,7 +578,6 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       concurrency,
       maxOutputBytes,
       truncate,
-      tail,
       reuse,
       acceptNewHostKey,
       stdin,
@@ -502,8 +592,16 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         return aliasDenial(policy, deniedAlias);
       }
 
-      const stdoutMaxBytes = maxOutputBytes ?? MCP_DEFAULT_STDOUT_BYTES;
-      const outputMode = truncate ?? (tail === true ? 'tail' : 'headtail');
+      // Keep the whole reply under the SDK stdio frame limit. The per-host cap
+      // shrinks as the fleet grows; the default (8 KiB) is unaffected.
+      const stdoutMaxBytes = Math.max(1, Math.min(
+        Math.floor(maxOutputBytes ?? MCP_DEFAULT_STDOUT_BYTES),
+        Math.floor(MCP_MAX_FLEET_OUTPUT_BYTES / uniqueAliases.length),
+      ));
+      const outputMode = truncate ?? 'headtail';
+      const effectiveTimeoutMs = timeoutMs ?? 120000;
+      // A connect timeout larger than the command budget can never fire in time.
+      const connectTimeout = Math.min(10, Math.max(1, Math.ceil(effectiveTimeoutMs / 1000)));
       let matcher: RegExp | undefined;
       if (match !== undefined) {
         try {
@@ -550,12 +648,13 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             batchMode: true,
             tty: tty === true,
             cwd: cwd !== false,
-            timeoutMs: timeoutMs ?? 120000,
+            connectTimeout,
+            timeoutMs: effectiveTimeoutMs,
             maxOutputBytes: stdoutMaxBytes,
             stderrMaxOutputBytes: Math.min(stdoutMaxBytes, MCP_DEFAULT_STDERR_BYTES),
             outputMode,
             reuse: reuse !== false,
-            hostKeyChecking: acceptNewHostKey === false ? undefined : 'accept-new',
+            hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
             stdin,
           });
           results[index] = result;
@@ -565,7 +664,11 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         }
       };
 
-      const workers = Math.min(concurrency ?? 4, uniqueAliases.length);
+      const workers = Math.max(1, Math.min(
+        16,
+        Math.floor(concurrency ?? MCP_DEFAULT_CONCURRENCY),
+        uniqueAliases.length,
+      ));
       await Promise.all(Array.from({ length: workers }, worker));
       recordConnectionsUsage(usedAliases);
 
@@ -582,12 +685,19 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       }
 
       const succeeded = results.filter(result => result.ok === true).length;
+      const duplicateCount = aliases.length - uniqueAliases.length;
       const summary = {
         total: uniqueAliases.length,
         succeeded,
         failed: uniqueAliases.length - succeeded,
+        ...(duplicateCount > 0
+          ? { requested: aliases.length, duplicates: duplicateCount }
+          : {}),
       };
 
+      // `match` runs on the already-capped stdout. A truncated stream can hide
+      // a match past the retained window, so say so instead of implying "none".
+      // Failed hosts are diagnostics and never disappear.
       const visible: RunLike[] = [];
       for (const result of results) {
         if (only === 'failures' && result.ok === true) {
@@ -595,14 +705,19 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         }
         if (matcher) {
           const stdout = typeof result.stdout === 'string' ? result.stdout : '';
-          if (stdout.length === 0) {
-            continue;
-          }
           const matchingLines = stdout.split('\n').filter(line => matcher!.test(line));
-          if (matchingLines.length === 0) {
+          if (matchingLines.length > 0) {
+            visible.push({ ...result, stdout: matchingLines.join('\n') });
             continue;
           }
-          visible.push({ ...result, stdout: matchingLines.join('\n') });
+          if (result.ok !== true) {
+            visible.push(result);
+            continue;
+          }
+          if (result.stdoutTruncated === true) {
+            visible.push({ ...result, matchMayHaveMissed: true });
+            continue;
+          }
           continue;
         }
         visible.push(result);
@@ -623,19 +738,19 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
     server.registerTool(
       'write_remote_file',
       {
-        description: 'Write a remote file (atomic=true: temp + rename).',
-        inputSchema: {
-          alias: z.string().min(1),
+        description: 'Write a remote file.',
+        inputSchema: strict({
+          alias: z.string(),
           path: z.string().min(1),
           content: z.string().max(2 * 1024 * 1024),
           encoding: z.enum(['utf8', 'base64']).optional(),
           append: z.boolean().optional(),
           createParents: z.boolean().optional(),
           mode: z.string().regex(/^[0-7]{3,4}$/).optional(),
-          timeoutMs: z.number().int().positive().optional(),
+          timeoutMs: z.number().positive().optional(),
           atomic: z.boolean().optional(),
           acceptNewHostKey: z.boolean().optional(),
-        },
+        }),
       },
       async ({ alias, path: remotePath, content, encoding, append, createParents, mode, atomic, timeoutMs, acceptNewHostKey }) => {
         if (!policy.isAliasAllowed(alias)) {
@@ -690,7 +805,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           cwd: true,
           timeoutMs: timeoutMs ?? 120000,
           reuse: true,
-          hostKeyChecking: acceptNewHostKey === false ? undefined : 'accept-new',
+          hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
           stdin: data,
           maxOutputBytes: 16 * 1024,
         });
@@ -715,7 +830,8 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
               : {
                 exitCode: result.exitCode,
                 errorKind: atomicFailure?.errorKind ?? result.errorKind ?? 'unknown',
-                hint: atomicFailure?.hint ?? result.hint,
+                hint: atomicFailure?.hint ?? (result.timedOut ? timeoutHint(result.hint) : result.hint),
+                ...(result.timedOut ? { timedOut: true, remoteMayStillRun: true } : {}),
                 stderr: result.stderr || undefined,
               }),
           },
@@ -731,17 +847,17 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       description: policy.readOnly
         ? 'Download with scp; uploads are refused.'
         : 'Copy files with scp.',
-      inputSchema: {
-        alias: z.string().min(1),
+      inputSchema: strict({
+        alias: z.string(),
         source: z.string().min(1),
         destination: z.string().min(1),
-        direction: z.enum(['upload', 'download']).describe('upload or download'),
+        direction: z.enum(['upload', 'download']),
         recursive: z.boolean().optional(),
         preserve: z.boolean().optional(),
-        timeoutMs: z.number().int().positive().optional(),
+        timeoutMs: z.number().positive().optional(),
         reuse: z.boolean().optional(),
         acceptNewHostKey: z.boolean().optional(),
-      },
+      }),
     },
     async ({ alias, source, destination, direction, recursive, preserve, timeoutMs, reuse, acceptNewHostKey }) => {
       if (!policy.isAliasAllowed(alias)) {
@@ -769,7 +885,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         preserve: preserve === true,
         timeoutMs: timeoutMs ?? DEFAULT_COPY_TIMEOUT_MS,
         reuse: reuse !== false,
-        hostKeyChecking: acceptNewHostKey === false ? undefined : 'accept-new',
+        hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
       });
 
       return ok(compactRunResult(result), !result.ok);
@@ -779,11 +895,11 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   server.registerTool(
     'print_ssh_command',
     {
-      description: 'Print an ssh command line.',
-      inputSchema: {
-        alias: z.string().min(1),
+      description: 'Print an ssh command.',
+      inputSchema: strict({
+        alias: z.string(),
         interactive: z.boolean().optional(),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async ({ alias, interactive }) => {
@@ -803,14 +919,15 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
     },
   );
 
-  if (!policy.readOnly) {
+  if (!policy.readOnly && !policy.lockStore) {
     server.registerTool(
       'import_connections',
       {
         description: 'Import connections.',
-        inputSchema: {
+        inputSchema: strict({
+          // Each connection stays permissive: exports carry id/lastUsed/link.
           connections: z.array(z.object({
-            alias: z.string().min(1),
+            alias: z.string(),
             user: z.string().min(1),
             host: z.string().min(1),
             port: z.union([z.string(), z.number()]).optional(),
@@ -819,7 +936,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             readonly: z.boolean().optional(),
           })),
           overwrite: z.boolean().optional(),
-        },
+        }),
       },
       async ({ connections, overwrite }) => {
         const imported: string[] = [];
@@ -856,9 +973,18 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             continue;
           }
 
-          const existed = Boolean(getConnectionByAlias(parsed.data.alias));
+          const existing = getConnectionByAlias(parsed.data.alias);
+          const existed = Boolean(existing);
           if (existed && overwrite !== true) {
             skipped.push(parsed.data.alias);
+            continue;
+          }
+          if (existing?.readonly === true && parsed.data.readonly === false) {
+            invalid.push({
+              connection: candidate,
+              error: `Connection "${parsed.data.alias}" is marked readonly; MCP cannot clear the flag.`,
+              errorKind: 'connection_readonly',
+            });
             continue;
           }
 
@@ -882,6 +1008,9 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           }
         }
 
+        if (imported.length > 0 || updated.length > 0) {
+          notifyConnectionsChanged(server);
+        }
         const result = {
           ok: invalid.length === 0,
           imported,
@@ -934,37 +1063,52 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '## Active policy',
           `- Allowed aliases: ${policy.allowedAliasesLabel()}.`,
           `- Read-only: ${policy.readOnly ? 'yes' : 'no'}.`,
+          `- Store mutations: ${policy.readOnly || policy.lockStore ? 'locked' : 'allowed'}.`,
           ...(policy.readOnly ? [`- ${READ_ONLY_NOTE}`] : []),
+          ...(policy.lockStore && !policy.readOnly
+            ? ['- Store lock removes add/update/remove/import only; run_command, file writes, and uploads stay available.']
+            : []),
           ...(policy.hasAliasAllowlist
-            ? ['- Tools that target an alias outside this list return `errorKind: "alias_not_allowed"` and do not touch the host.']
+            ? [
+              '- Tools that target an alias outside this list return `errorKind: "alias_not_allowed"` and do not touch the host.',
+              '- This is an alias allowlist, not a host allowlist: an allowed alias can be added or updated to point at another host (unless store mutations are locked).',
+            ]
             : []),
           `- Feedback: ${policy.feedback ? 'on (report_issue is available)' : 'off'}.`,
           '',
           '## Tools',
           policy.readOnly
             ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
-            : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_remote_file, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
+            : policy.lockStore
+              ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.'
+              : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_remote_file, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
+          '- Store and execution tool arguments are strict: unknown keys fail instead of silently using defaults. The deprecated `tail` key no longer exists; use `truncate: "tail"`.',
           '',
           '## Mental model',
           '- Each `run_command` is an independent, non-interactive shell. There is no live shell between calls: `cd` and exports do not persist.',
           '- Pass `cwd: true` (the default) to start in the stored `remote_path`, or include `cd /path && ...` in the command.',
           '- Connections are pooled with OpenSSH ControlMaster. The first call pays the handshake; later calls usually attach to a warm session (`reused: true`). Pass `reuse: false` to force a fresh connection.',
           '- `BatchMode=yes`, `-T`, and a connect timeout are always on. Password prompts fail instead of hanging.',
+          '- `tty: true` forces a remote pseudo-terminal (`-tt`) even though MCP has no local terminal; expect CRLF line endings.',
           '',
           '## Responses',
           '- Results are compact by default: echoed input (`command`, `remoteCommand`, `target`, `cwd`), empty streams, zero counters, and false flags are omitted. Pass `verbose: true` to `run_command` or `run_on_many` for the full shape.',
-          '- `list_connections` and `sshya://connections` return only `alias`, `target`, and non-empty `keyPath`/`remotePath`/`readonly`, most recently used first. Use `get_connection` or `print_ssh_command` for ssh args and commands.',
-          '- `run_on_many` always returns `{total, succeeded, failed}`; use `only: "failures"` or `match` (regex on stdout, matching lines only) to shrink fleet replies.',
+          '- `list_connections` and `sshya://connections` return only `alias`, `target`, and non-empty `keyPath`/`remotePath`/`readonly`/`linked`, most recently used first. Use `get_connection` or `print_ssh_command` for ssh args and commands.',
+          '- `run_on_many` returns `{total, succeeded, failed}`; duplicate aliases are deduplicated and reported as `summary.duplicates`/`summary.requested`.',
+          '- `match` (regex on stdout lines) keeps only matching lines. Failed hosts are always returned as diagnostics. If stdout was truncated and nothing matched, the host carries `matchMayHaveMissed: true`; rerun with a narrower command or a larger `maxOutputBytes`.',
           '- `ok` is true only when every host exited 0 and did not time out.',
           '',
           '## Output',
           '- stdout and stderr are capped per stream. Defaults: 8 KiB stdout kept as head+tail (first half + last half) and 4 KiB stderr. Byte/line counters, `*Truncated`, and `truncation` (`head`|`tail`|`headtail`) are reported only when a stream was cut.',
           '- To see more, narrow the command first: `grep`, `sed -n "200,240p"`, or `| tail -n 100`. `truncate` only chooses which part survives; it does not add `tail -n`. Raise `maxOutputBytes` when the extra output is genuinely needed.',
+          '- `run_command` caps `maxOutputBytes` at 1 MiB. `run_on_many` also shares a 2 MiB aggregate budget: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`.',
+          '- MCP defaults to `concurrency: 8` (capped by the host count) and derives `ConnectTimeout` from `timeoutMs`.',
           '',
           '## Failure handling',
-          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, plus `alias_not_found`, `invalid_arguments`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
+          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `write_failed`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
           '- An unknown alias returns `errorKind: "alias_not_found"` with up to three `suggestions`; fix the alias and retry, never execute against a suggestion automatically.',
           '- Read `hint` before retrying. Common fixes: `acceptNewHostKey: true` for first contact, a corrected `keyPath`, a different port, or `tty: true` when sudo needs a terminal. Prefer passwordless `sudo -n` for agents.',
+          '- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host.',
           '- `test_connection` is a cheap `true` probe. `run_on_many` checks a fleet in one call.',
           '',
           '## Files',
@@ -973,11 +1117,13 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- `grep_remote` returns `file:line:text` matches; `stat_remote` returns size/mode/mtime/type. Both avoid parsing `ls -l` in the model.',
           '- `copy_file` uses scp for uploads/downloads.',
           '- `write_remote_file` pipes bytes through SSH; pass `atomic: true` to write a temp file and rename it into place.',
-          '- A connection with `readonly: true` refuses replace_in_remote_file, write_remote_file, and copy_file uploads. The flag does not restrict run_command.',
+          '- A connection with `readonly: true` refuses replace_in_remote_file, write_remote_file, and copy_file uploads. MCP cannot clear `readonly` or remove the connection; use the sshya CLI. The flag does not restrict run_command.',
           '',
           '## Safety',
-          '- Unknown host keys are trusted once (TOFU) by default in MCP. Pass `acceptNewHostKey: false` when that is not acceptable.',
+          '- Host keys: omitted `acceptNewHostKey` honors `SSHYA_HOST_KEY_CHECKING`, else TOFU (`accept-new`); `true` forces `accept-new`; `false` forces `strict`. File tools follow the same env policy.',
           '- Read-only mode guards the sshya store against MCP mutations and the remote host against uploads. It does not sandbox anything: run_command and run_on_many can still change anything the SSH user can, and copy_file downloads still write local files at the chosen path.',
+          '- `--lock-store`/`SSHYA_MCP_LOCK_STORE=1` removes add/update/remove/import but keeps remote execution and file writes. Use it when the store must stay fixed while agents still deploy.',
+          '- Note that `--aliases` filters aliases, not hosts: without `--lock-store`, an agent can repoint an allowed alias to another host.',
           '- Connection details are stored locally in `~/.sshya/sshm.json`; set `SSHYA_DB` to isolate an agent workspace.',
           '- Connections marked `linked: true` come from a lazybackup instance (`sshya link`), which is their source of truth. Alias/user/host/port changes and removal are refused with `errorKind: "linked_connection"`; only keyPath, remotePath, and readonly are local. The list refreshes from lazybackup automatically.',
           ...(policy.feedback
@@ -1015,6 +1161,9 @@ export const createMcpServer = async (options: McpServerOptions = {}): Promise<M
         'Read the sshya://guide resource before the first command for output caps, pooling, truncation advice, and error handling.',
         policy.inlineSummary(),
         ...(policy.readOnly ? [READ_ONLY_NOTE] : []),
+        ...(policy.lockStore && !policy.readOnly
+          ? ['Store mutations are locked: add/update/remove/import are unavailable; remote execution and file writes remain.']
+          : []),
         ...(policy.hasAliasAllowlist
           ? ['Aliases outside the allowlist are refused with errorKind "alias_not_allowed"; listings are filtered.']
           : []),

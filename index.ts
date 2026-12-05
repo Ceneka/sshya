@@ -404,12 +404,16 @@ program
   .description('Start the sshya MCP server on stdio for agent integrations')
   .option('--aliases <patterns>', 'Only expose these aliases (comma-separated, supports simple globs like stg-*)')
   .option('--read-only', 'Expose read-only tools only: no store mutations, remote file writes, or uploads')
+  .option('--lock-store', 'Refuse add/update/remove/import; remote execution and file writes stay available')
   .option('--feedback', 'Opt in to the report_issue tool so agents can report sshya problems (saved locally)')
-  .action(async (options: { aliases?: string; readOnly?: boolean; feedback?: boolean }) => {
+  .action(async (options: { aliases?: string; readOnly?: boolean; lockStore?: boolean; feedback?: boolean }) => {
     const { runMcpServer } = await import('./src/mcp/server');
     await runMcpServer({
-      aliases: options.aliases?.trim() ? options.aliases : undefined,
+      // Presence matters: `--aliases ""` is an empty allowlist (deny all),
+      // distinct from omitting the option.
+      aliases: options.aliases,
       readOnly: options.readOnly === true ? true : undefined,
+      lockStore: options.lockStore === true ? true : undefined,
       feedback: options.feedback === true ? true : undefined,
     });
   });
