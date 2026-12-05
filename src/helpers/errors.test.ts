@@ -30,10 +30,59 @@ describe('classifySshError', () => {
     expect(classifySshError('ssh: connect to host example.com port 22: Connection refused', { exitCode: 255 })?.kind).toBe('refused');
   });
 
+  test('keeps SSH client rules for exit 255', () => {
+    expect(classifySshError('Host key verification failed.', { exitCode: 255 })?.kind).toBe('host-key');
+    expect(classifySshError('client_loop: send disconnect: Broken pipe', { exitCode: 255 })?.kind).toBe('network');
+    expect(classifySshError('Load key "/home/me/.ssh/id_rsa": invalid format', { exitCode: 255 })?.kind).toBe('key');
+  });
+
+  test('does not blame sshd for failures reported by the remote command', () => {
+    // Remote curl: exit 7, "Connection refused" is the target of the remote
+    // command, not the SSH connection.
+    const refused = classifySshError('curl: (7) Failed to connect: Connection refused', { exitCode: 7 });
+    expect(refused?.kind).toBe('remote');
+    expect(refused?.hint).not.toContain('sshd');
+
+    // A config tool that could not find a file is not a missing command.
+    const missingFile = classifySshError('error: file not found: /etc/app.conf', { exitCode: 1 });
+    expect(missingFile?.kind).toBe('remote');
+    expect(missingFile?.hint).not.toContain('install');
+
+    // A broken pipe inside the remote pipeline is not a dropped SSH session.
+    const brokenPipe = classifySshError('tar: write error: Broken pipe', { exitCode: 1 });
+    expect(brokenPipe?.kind).toBe('remote');
+    expect(brokenPipe?.retryable).toBe(false);
+
+    // A remote file's permissions are not the local private key's.
+    const permissions = classifySshError('warning: Bad permissions on /srv/data', { exitCode: 1 });
+    expect(permissions?.kind).toBe('remote');
+    expect(permissions?.hint).not.toContain('chmod 600');
+
+    // A nested ssh that fails does not describe this connection's host key.
+    const nested = classifySshError('Host key verification failed.', { exitCode: 1 });
+    expect(nested?.kind).toBe('remote');
+  });
+
+  test('treats a missing exit code as a transport failure', () => {
+    expect(classifySshError('ssh: connect to host example.com port 22: Connection refused', { exitCode: null })?.kind)
+      .toBe('refused');
+    expect(classifySshError('client_loop: send disconnect: Broken pipe')?.kind).toBe('network');
+  });
+
   test('timeouts win over other text', () => {
     const result = classifySshError('Permission denied', { timedOut: true, exitCode: null, timeoutMs: 5000 });
     expect(result?.kind).toBe('timeout');
     expect(result?.hint).toContain('5s');
+  });
+
+  test('local sshya timeouts win over SSH transport text', () => {
+    const result = classifySshError('Permission denied (publickey).', {
+      timedOut: true,
+      exitCode: 255,
+      timeoutMs: 2000,
+    });
+    expect(result?.kind).toBe('timeout');
+    expect(result?.hint).toContain('aborted by sshya');
   });
 
   test('explains an empty stderr failure', () => {
@@ -45,6 +94,46 @@ describe('classifySshError', () => {
   test('classifies remote command-not-found', () => {
     expect(classifySshError('bash: line 1: htop: command not found', { exitCode: 127 })?.kind)
       .toBe('remote-command');
+    expect(classifySshError('sh: 1: htop: not found', { exitCode: 127 })?.kind)
+      .toBe('remote-command');
+  });
+
+  test('keeps remote-command rules available on remote exit codes', () => {
+    expect(classifySshError('sudo: a password is required', { exitCode: 1 })?.kind).toBe('sudo_password');
+    expect(classifySshError('cp: cannot create regular file: Permission denied', { exitCode: 1 })?.kind)
+      .toBe('remote-permission');
+    expect(classifySshError('write error: No space left on device', { exitCode: 1 })?.kind).toBe('remote');
+  });
+
+  test('classifies algorithm negotiation failures with actionable hints', () => {
+    const hostKey = classifySshError(
+      'Unable to negotiate with 203.0.113.10 port 22: no matching host key type found. Their offer: ssh-rsa',
+      { exitCode: 255 },
+    );
+    expect(hostKey?.kind).toBe('algorithm');
+    expect(hostKey?.hint).toContain('HostKeyAlgorithms=+ssh-rsa');
+    expect(hostKey?.hint).toContain('PubkeyAcceptedAlgorithms');
+
+    const kex = classifySshError(
+      'Unable to negotiate with 203.0.113.10 port 22: no matching key exchange method found.',
+      { exitCode: 255 },
+    );
+    expect(kex?.kind).toBe('algorithm');
+    expect(kex?.hint).toContain('KexAlgorithms');
+
+    const cipher = classifySshError(
+      'Unable to negotiate with 203.0.113.10 port 22: no matching cipher found.',
+      { exitCode: 255 },
+    );
+    expect(cipher?.kind).toBe('algorithm');
+    expect(cipher?.hint).toContain('Ciphers');
+  });
+
+  test('explains an invalid private key format', () => {
+    const result = classifySshError('Load key "/home/me/.ssh/id_rsa": invalid format', { exitCode: 255 });
+    expect(result?.kind).toBe('key');
+    expect(result?.hint).toContain('ssh-keygen -p');
+    expect(result?.hint).toContain('ssh-keygen -t ed25519');
   });
 
   test('classifies sudo tty requirements with an MCP-friendly hint', () => {
@@ -70,10 +159,15 @@ describe('classifySshError', () => {
     expect(password?.hint).toContain('NOPASSWD');
   });
 
-  test('does not leave CLI-only flags in generic hints', () => {
-    const unknown = classifySshError('something unexpected', { exitCode: 1 });
-    expect(unknown?.kind).toBe('unknown');
-    expect(unknown?.hint).toContain('timeoutMs');
-    expect(unknown?.hint).toContain('--timeout');
+  test('falls back to remote for non-transport failures and unknown for transport ones', () => {
+    const remote = classifySshError('something unexpected', { exitCode: 1 });
+    expect(remote?.kind).toBe('remote');
+    expect(remote?.hint).toContain('timeoutMs');
+    expect(remote?.hint).toContain('--timeout');
+
+    const transport = classifySshError('something unexpected', { exitCode: 255 });
+    expect(transport?.kind).toBe('unknown');
+    expect(transport?.hint).toContain('timeoutMs');
+    expect(transport?.hint).toContain('--timeout');
   });
 });

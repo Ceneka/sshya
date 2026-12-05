@@ -34,7 +34,7 @@
 - Commands: `link set [url] --token|--token-stdin --cf-client-id --cf-client-secret --ttl --[no-]authorize --no-sync` (same URL keeps token, CF secrets, key map, and `vaultKeys`), `link show`, `link key [id|name] [path] [--unset]` (lists stored keys with their servers, or maps one and syncs; always fetches `/api/ssh-keys`), `link revoke` (removes the device key from every server that has it and sets `authorizeKeys: false`), `link unset [--purge]` (default detaches linked entries into local ones), `sync`
 
 ### SSH argv (`src/helpers/ssh.ts`)
-- Single source of truth for `-i`, `-p`, `-t`/`-T`, `BatchMode`, `ConnectTimeout`, keepalives, host-key policy, ControlMaster, and `cd <remote_path> && <command>`
+- Single source of truth for `-i`, `-p`, `-t`/`-T`, `BatchMode`, `ConnectTimeout`, keepalives, host-key policy, ControlMaster, and `cd -- <remote_path> && <command>` (the `--` keeps a path that starts with `-` from being read as a cd option)
 - `buildSshArgs()` for non-interactive/agent use, `buildInteractiveSshArgs()` for a login shell
 - `buildSshOptionArgs()` is shared with scp (which uses `-P` for the port)
 
@@ -48,7 +48,7 @@
 - `ByteCapture` caps each stream, counts bytes/lines, preserves UTF-8 boundaries, and emits a truncation marker. Modes: `head`, `tail`, and `headtail` (first ~N/2 + last ~N/2, tail kept in a fixed-size ring buffer, cuts preferred at newline boundaries)
 - Defaults: 16 KiB per stream for the CLI/JSON (`SSHYA_MAX_OUTPUT` overrides); MCP passes 8 KiB stdout + 4 KiB stderr in `headtail` mode
 - Results report `stdoutTruncated`/`stderrTruncated`; `truncation` (`head`|`tail`|`headtail`) is added only when something was actually cut
-- `classifySshError()` maps stderr to `errorKind` plus an actionable `hint`; timeouts win over other patterns, and sudo failures split into `tty` (`tty: true` / `sudo -n`) and `sudo_password` (NOPASSWD / `sudo -n`)
+- `classifySshError()` maps stderr to `errorKind` plus an actionable `hint`. Client/transport rules (host key, DNS, refused, auth, key, algorithm negotiation, connection timeout, dropped network) only run when the exit code is 255 (OpenSSH's own error code) or null/undefined (killed before it could report); any other exit code can only match remote-command rules (tty, sudo, shell, command not found, remote permissions, full/read-only filesystems) and otherwise falls back to `remote`, so a remote `curl` "Connection refused" or a tool's "Broken pipe" is not blamed on sshd. Timeouts win over other patterns (`timedOut`, CLI exit 124), and sudo failures split into `tty` (`tty: true` / `sudo -n`) and `sudo_password` (NOPASSWD / `sudo -n`). `algorithm` covers host key, KEX, cipher, and MAC negotiation failures
 
 ### Commands (`index.ts` / `s.ts`)
 - `add`/`remove`/`update`/`list`/`show`: Manage connections

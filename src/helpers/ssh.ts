@@ -137,7 +137,8 @@ export const buildRemoteCommandLine = (
   const remotePath = connection.remote_path?.trim();
 
   if (options.cwd !== false && remotePath) {
-    parts.push(`cd ${quoteRemotePath(remotePath)}`);
+    // `--` keeps a path that starts with `-` from being parsed as a cd option.
+    parts.push(`cd -- ${quoteRemotePath(remotePath)}`);
   }
   if (command.trim().length > 0) {
     parts.push(command);

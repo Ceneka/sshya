@@ -13,6 +13,7 @@ export type SshErrorKind =
   | 'timeout'
   | 'auth'
   | 'key'
+  | 'algorithm'
   | 'network'
   | 'remote-permission'
   | 'remote-command'
@@ -43,7 +44,13 @@ interface Rule {
   retryable?: boolean;
 }
 
-const rules: Rule[] = [
+/**
+ * Rules that only make sense for the local OpenSSH client. OpenSSH reports its
+ * own failures with exit code 255, so these must not run on arbitrary remote
+ * stderr: a remote `curl` can print "Connection refused" and a remote tool can
+ * print "Broken pipe" without sshd being involved at all.
+ */
+const clientRules: Rule[] = [
   {
     kind: 'host-key-changed',
     pattern: /REMOTE HOST IDENTIFICATION HAS CHANGED|Host key for .+ has changed|host key .* changed/i,
@@ -54,6 +61,30 @@ const rules: Rule[] = [
     pattern: /Host key verification failed|No .+ host key is known|not a valid known_hosts/i,
     hint: 'First contact with this host. Retry with `--accept-new-host-key` on the CLI or `acceptNewHostKey: true` in MCP to trust the key once (TOFU), or preload it with `ssh-keyscan -p <port> <host> >> ~/.ssh/known_hosts`.',
     retryable: true,
+  },
+  {
+    kind: 'algorithm',
+    pattern: /no matching host key type found/i,
+    hint: 'The client and server share no host key algorithm. If the server is old but trusted, pin it in `~/.ssh/config` for that host with `HostKeyAlgorithms=+ssh-rsa` (add `PubkeyAcceptedAlgorithms=+ssh-rsa` if the server also rejects RSA auth); otherwise update OpenSSH on either side.',
+    retryable: false,
+  },
+  {
+    kind: 'algorithm',
+    pattern: /no matching key exchange method found/i,
+    hint: 'The client and server share no key exchange method. If the server is old but trusted, add the algorithm it offers (for example `KexAlgorithms=+diffie-hellman-group14-sha1`) to `~/.ssh/config` for that host; otherwise update OpenSSH on either side.',
+    retryable: false,
+  },
+  {
+    kind: 'algorithm',
+    pattern: /no matching cipher found/i,
+    hint: 'The client and server share no cipher. If the server is old but trusted, add the cipher it offers (for example `Ciphers=+aes128-cbc`) to `~/.ssh/config` for that host; otherwise update OpenSSH on either side.',
+    retryable: false,
+  },
+  {
+    kind: 'algorithm',
+    pattern: /no matching MAC found/i,
+    hint: 'The client and server share no MAC. If the server is old but trusted, add the MAC it offers (for example `MACs=+hmac-sha1`) to `~/.ssh/config` for that host; otherwise update OpenSSH on either side.',
+    retryable: false,
   },
   {
     kind: 'dns',
@@ -93,6 +124,12 @@ const rules: Rule[] = [
   },
   {
     kind: 'key',
+    pattern: /Load key .*: invalid format/i,
+    hint: 'The private key exists but OpenSSH cannot parse it (wrong or corrupt format, an SSH1/PuTTY key, or an unsupported cipher). Convert or rewrite it with `ssh-keygen -p -f <key_path>` (export .ppk keys to OpenSSH format first), or regenerate it with `ssh-keygen -t ed25519 -f <key_path>` and reinstall the public key.',
+    retryable: false,
+  },
+  {
+    kind: 'key',
     pattern: /Bad permissions|UNPROTECTED PRIVATE KEY|Permissions .+ for '.+' are too open/i,
     hint: 'The private key permissions are too open. Run `chmod 600 <key_path>`.',
     retryable: false,
@@ -103,6 +140,13 @@ const rules: Rule[] = [
     hint: 'The TCP session dropped or the SSH banner was unreadable. Retry; if it repeats, check the network, fail2ban, or sshd MaxStartups.',
     retryable: true,
   },
+];
+
+/**
+ * Rules for the remote command itself. These can apply to any exit code,
+ * including 255 when a remote command (for example a nested ssh) uses it.
+ */
+const remoteRules: Rule[] = [
   {
     kind: 'tty',
     pattern: /sudo: a terminal is required|sudo: no tty present|must have a tty to run sudo/i,
@@ -123,7 +167,7 @@ const rules: Rule[] = [
   },
   {
     kind: 'remote-command',
-    pattern: /command not found|not found: .+|: not found$/im,
+    pattern: /command not found|: not found$/im,
     hint: 'The remote shell could not find the command. Check the remote PATH or install it; the non-interactive shell does not use your local PATH.',
     retryable: false,
   },
@@ -146,6 +190,10 @@ const rules: Rule[] = [
     retryable: false,
   },
 ];
+
+/** OpenSSH exits 255 for its own failures; a killed client has no exit code. */
+const isTransportExit = (exitCode: number | null | undefined): boolean =>
+  exitCode === 255 || exitCode === undefined || exitCode === null;
 
 export const classifySshError = (
   stderr: string,
@@ -176,7 +224,10 @@ export const classifySshError = (
     };
   }
 
-  for (const rule of rules) {
+  const transportFailure = isTransportExit(options.exitCode);
+  const applicableRules = transportFailure ? [...clientRules, ...remoteRules] : remoteRules;
+
+  for (const rule of applicableRules) {
     if (rule.pattern.test(text)) {
       return {
         kind: rule.kind,
@@ -186,9 +237,17 @@ export const classifySshError = (
     }
   }
 
+  if (transportFailure) {
+    return {
+      kind: 'unknown',
+      hint: 'The SSH client or remote command failed. Inspect stderr; retry with a larger `timeoutMs` (MCP) or `--timeout` (CLI), and run `sshya doctor --probe` locally to isolate the cause.',
+      retryable: false,
+    };
+  }
+
   return {
-    kind: 'unknown',
-    hint: 'The SSH client or remote command failed. Inspect stderr; retry with a larger `timeoutMs` (MCP) or `--timeout` (CLI), and run `sshya doctor --probe` locally to isolate the cause.',
+    kind: 'remote',
+    hint: `The remote command failed with exit code ${options.exitCode}; this is not an SSH transport error, so check the command, its inputs, and stderr. If it was slow rather than wrong, raise \`timeoutMs\` (MCP) or \`--timeout\` (CLI).`,
     retryable: false,
   };
 };

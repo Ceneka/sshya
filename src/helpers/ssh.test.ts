@@ -54,14 +54,24 @@ describe('buildSshArgs', () => {
     const args = buildInteractiveSshArgs({ ...connection, remote_path: '/srv/app' });
     expect(args).toContain('-t');
     expect(args.some(arg => arg.startsWith('ControlMaster='))).toBe(false);
-    expect(args.at(-1)).toBe('cd /srv/app && exec "$SHELL" -l');
+    expect(args.at(-1)).toBe('cd -- /srv/app && exec "$SHELL" -l');
+  });
+
+  test('passes a remote path that starts with a dash after --', () => {
+    const args = buildInteractiveSshArgs({ ...connection, remote_path: '-srv/app' });
+    expect(args.at(-1)).toBe('cd -- -srv/app && exec "$SHELL" -l');
   });
 });
 
 describe('buildRemoteCommandLine', () => {
   test('quotes the remote path and preserves the command', () => {
     const line = buildRemoteCommandLine({ ...connection, remote_path: "/srv/it's here" }, 'ls -la');
-    expect(line).toBe("cd '/srv/it'\\''s here' && ls -la");
+    expect(line).toBe("cd -- '/srv/it'\\''s here' && ls -la");
+  });
+
+  test('does not let a leading dash turn cd into an option', () => {
+    expect(buildRemoteCommandLine({ ...connection, remote_path: '-srv/app' }, 'pwd'))
+      .toBe('cd -- -srv/app && pwd');
   });
 
   test('can skip cwd', () => {
@@ -71,7 +81,7 @@ describe('buildRemoteCommandLine', () => {
 
   test('expands a home-relative remote path instead of quoting the tilde', () => {
     expect(buildRemoteCommandLine({ ...connection, remote_path: '~/srv it' }, 'pwd'))
-      .toBe(`cd "$HOME"/'srv it' && pwd`);
+      .toBe(`cd -- "$HOME"/'srv it' && pwd`);
   });
 });
 
