@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { getDbPath } from '../dbPath';
+import { readLinkState, writeLinkState } from './config';
 
 /**
  * Detached auto-sync for the CLI.
@@ -170,23 +171,48 @@ export interface SpawnBackgroundSyncOptions {
   env?: NodeJS.ProcessEnv;
   /** Test hook: inject a fake spawner instead of launching a process. */
   spawnImpl?: typeof spawn;
+  /** Test hook: override the entry-path existence check. */
+  exists?: (file: string) => boolean;
 }
+
+/** Record the attempt so a broken entry path is not retried on every command. */
+const recordSpawnAttempt = (): void => {
+  try {
+    writeLinkState({ ...readLinkState(), lastAttemptAt: Date.now() });
+  } catch {
+    // Best effort: failing to record only means the next command may retry.
+  }
+};
 
 /**
  * Launch `sshya __sync` detached. The entry path is passed in by the caller
  * (`index.ts`/`s.ts`) because bundled code can live in a `dist/` chunk whose
  * own `import.meta.url` does not point at the CLI entry.
+ *
+ * The attempt is recorded before spawning: `autoSyncDue()` backs off for 60 s
+ * while it is newer than the last successful sync, so a missing/broken entry
+ * does not spawn a child on every command. A spawn error event is swallowed:
+ * without a listener Node throws from the parent process.
  */
 export const spawnBackgroundSync = (
   entryPath: string,
   options: SpawnBackgroundSyncOptions = {},
 ): boolean => {
   try {
+    const exists = options.exists ?? fs.existsSync;
+    recordSpawnAttempt();
+    if (!exists(entryPath)) {
+      return false;
+    }
     const child = (options.spawnImpl ?? spawn)(
       options.execPath ?? process.execPath,
       [entryPath, BACKGROUND_SYNC_COMMAND],
       { detached: true, stdio: 'ignore', env: options.env ?? process.env },
     );
+    child.on('error', () => {
+      // A detached child that cannot start (ENOENT, EACCES) must not crash the
+      // parent; the recorded attempt provides the 60 s retry backoff.
+    });
     child.unref();
     return true;
   } catch {

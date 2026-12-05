@@ -73,12 +73,33 @@ const errorMessageFrom = (text: string): string | undefined => {
   }
 };
 
+/**
+ * Time left for this request: the per-request timeout, capped by the sync's
+ * absolute deadline. Expired before it starts means "ran out of time", not a
+ * server failure.
+ */
+const requestBudget = (pathname: string, timeoutMs: number, deadline: number | undefined): number => {
+  if (deadline === undefined) {
+    return timeoutMs;
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    throw new LinkFetchError(
+      `The lazybackup sync ran out of time before requesting ${pathname}.`,
+      'link_unreachable',
+      'Run `sshya sync` to finish the refresh without the automatic time budget.',
+    );
+  }
+  return Math.max(1, Math.floor(Math.min(timeoutMs, remaining)));
+};
+
 const requestJson = async (
   config: LinkConfig,
   pathname: string,
   timeoutMs: number,
   fetchImpl: FetchLike,
   request: { method?: string; body?: unknown } = {},
+  deadline?: number,
 ): Promise<unknown> => {
   const url = `${config.url}${pathname}`;
   const headers = buildHeaders(config);
@@ -93,9 +114,12 @@ const requestJson = async (
       ...(request.body !== undefined ? { body: JSON.stringify(request.body) } : {}),
       // A CF Access login redirect must surface as an error, not as HTML.
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(requestBudget(pathname, timeoutMs, deadline)),
     });
   } catch (err) {
+    if (err instanceof LinkFetchError) {
+      throw err;
+    }
     const reason = err instanceof Error ? err.message : String(err);
     throw new LinkFetchError(
       `Could not reach lazybackup at ${config.url}: ${reason}`,
@@ -148,32 +172,84 @@ const requestJson = async (
   }
 };
 
-const isServer = (value: unknown): value is LazybackupServer => {
-  if (!value || typeof value !== 'object') {
-    return false;
+/**
+ * Validate one `/api/servers` row. A malformed row used to be filtered out
+ * silently, and `planSync` then treated its linked local connection as deleted
+ * (removing it). Abort the whole snapshot instead: the store stays untouched.
+ */
+const parseServerRow = (value: unknown, index: number): LazybackupServer => {
+  const invalid = (problem: string): never => {
+    const rawId = value && typeof value === 'object' ? (value as Record<string, unknown>).id : undefined;
+    const id = typeof rawId === 'string' && rawId.trim() ? ` (id "${rawId.trim()}")` : '';
+    throw new LinkFetchError(
+      `lazybackup returned an invalid server row at index ${index}${id}: ${problem}.`,
+      'link_bad_response',
+      'sshya left the local connections untouched. Fix the server in lazybackup (or update sshya if its API changed) and run `sshya sync` again.',
+    );
+  };
+
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return invalid('expected an object');
   }
   const row = value as Record<string, unknown>;
-  return typeof row.id === 'string' && typeof row.name === 'string' && typeof row.host === 'string' && typeof row.username === 'string';
+  const requiredString = (field: string): string => {
+    if (typeof row[field] !== 'string' || !(row[field] as string).trim()) {
+      return invalid(`${field} must be a non-empty string`);
+    }
+    return (row[field] as string).trim();
+  };
+  const id = requiredString('id');
+  const name = requiredString('name');
+  const host = requiredString('host');
+  const username = requiredString('username');
+
+  let port: number | undefined;
+  if (row.port !== undefined && row.port !== null) {
+    const candidate = typeof row.port === 'number'
+      ? row.port
+      : typeof row.port === 'string' && row.port.trim()
+        ? Number(row.port)
+        : Number.NaN;
+    if (!Number.isInteger(candidate) || candidate < 1 || candidate > 65_535) {
+      return invalid('port must be an integer between 1 and 65535');
+    }
+    port = candidate;
+  }
+
+  return {
+    ...(row as unknown as LazybackupServer),
+    id,
+    name,
+    host,
+    username,
+    ...(port !== undefined ? { port } : {}),
+  };
 };
 
 /** Fetch servers plus stored keys (to resolve `sshKeyId` → a key path). */
 export const fetchLazybackupSnapshot = async (
   config: LinkConfig,
-  options: { timeoutMs?: number; fetchImpl?: FetchLike; includeKeys?: boolean } = {},
+  options: {
+    timeoutMs?: number;
+    /** Absolute epoch ms shared by every request in this sync. */
+    deadline?: number;
+    fetchImpl?: FetchLike;
+    includeKeys?: boolean;
+  } = {},
 ): Promise<LazybackupSnapshot> => {
   const timeoutMs = options.timeoutMs ?? 15_000;
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
 
-  const serversRaw = await requestJson(config, '/api/servers', timeoutMs, fetchImpl);
+  const serversRaw = await requestJson(config, '/api/servers', timeoutMs, fetchImpl, {}, options.deadline);
   if (!Array.isArray(serversRaw)) {
     throw new LinkFetchError('lazybackup /api/servers did not return a list.', 'link_bad_response');
   }
-  const servers = serversRaw.filter(isServer);
+  const servers = serversRaw.map(parseServerRow);
 
   let keys: LazybackupSshKey[] = [];
   if (options.includeKeys || servers.some(server => server.sshKeyId)) {
     try {
-      const keysRaw = await requestJson(config, '/api/ssh-keys', timeoutMs, fetchImpl) as { storedKeys?: unknown };
+      const keysRaw = await requestJson(config, '/api/ssh-keys', timeoutMs, fetchImpl, {}, options.deadline) as { storedKeys?: unknown };
       if (Array.isArray(keysRaw?.storedKeys)) {
         keys = keysRaw.storedKeys.filter(
           (key): key is LazybackupSshKey => Boolean(key) && typeof (key as LazybackupSshKey).id === 'string',

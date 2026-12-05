@@ -34,6 +34,12 @@ export interface AutoSyncGateOptions {
   state?: LinkState;
   now?: number;
   env?: NodeJS.ProcessEnv;
+  /**
+   * The detached `__sync` child ignores the "a spawn was just attempted"
+   * backoff: it *is* that attempt. Every other caller respects it so a broken
+   * entry path is not spawned on every command.
+   */
+  ignoreRecentAttempt?: boolean;
 }
 
 /**
@@ -54,7 +60,24 @@ export const autoSyncDue = (options: AutoSyncGateOptions = {}): AutoSyncGate => 
   if (state.lastSyncAt && now - state.lastSyncAt < config.ttlSeconds * 1000) {
     return { due: false, reason: 'fresh', config, state };
   }
-  if (state.lastError && state.lastAttemptAt && now - state.lastAttemptAt < FAILURE_BACKOFF_MS) {
+  if (
+    !options.ignoreRecentAttempt
+    && state.lastError
+    && state.lastAttemptAt
+    && now - state.lastAttemptAt < FAILURE_BACKOFF_MS
+  ) {
+    return { due: false, reason: 'backoff', config, state };
+  }
+  // A spawn/refresh was started after the last successful sync but has not
+  // finished yet (or its child never ran): do not start another one for a
+  // minute. The background child itself passes `ignoreRecentAttempt`: the
+  // parent already checked the gate and may have just refreshed `lastAttemptAt`.
+  if (
+    !options.ignoreRecentAttempt
+    && state.lastAttemptAt
+    && state.lastAttemptAt > (state.lastSyncAt ?? 0)
+    && now - state.lastAttemptAt < FAILURE_BACKOFF_MS
+  ) {
     return { due: false, reason: 'backoff', config, state };
   }
   return { due: true, reason: 'due', config, state };

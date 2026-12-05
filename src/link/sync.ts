@@ -62,6 +62,13 @@ export interface SyncReport {
   warnings: SyncWarning[];
   /** Aliases where lazybackup just installed this machine's sshya key. */
   authorized: string[];
+  /**
+   * True when at least one server authorization really failed (or the device
+   * key could not be created). `ok` stays true: the server list synced, only
+   * the key step needs attention. Servers skipped for lack of time are not
+   * failures: they are retried on the next sync.
+   */
+  authorizationFailed: boolean;
 }
 
 /** lazybackup server names are free text; aliases should be shell-friendly. */
@@ -198,6 +205,7 @@ export const planSync = (
     conflicts: [],
     warnings: [],
     authorized: [],
+    authorizationFailed: false,
   };
   const pending: PendingAuthorization[] = [];
   const deviceKey = options.deviceKey;
@@ -220,17 +228,40 @@ export const planSync = (
     return { keyPath: undefined, warning: want.warning, fingerprint };
   };
 
-  // Stable alias per server: sort by id so duplicate names get the same suffix every time.
-  const usedRemoteAliases = new Set<string>();
+  // Stable alias per server, without ever moving an already-linked server to
+  // a different host: reserve the current alias of every linked connection
+  // whose remote name still produces that same slug. New servers (including a
+  // duplicate name with a smaller id) then get a suffix instead of stealing it.
+  const remoteById = new Map(snapshot.servers.map(server => [server.id, server]));
+  const reservedByServer = new Map<string, string>();
+  const aliasOwners = new Map<string, string>();
+  for (const connection of local) {
+    if (!connection.link) {
+      continue;
+    }
+    const remote = remoteById.get(connection.link.id);
+    if (
+      remote
+      && aliasFromName(remote.name) === connection.alias
+      && !aliasOwners.has(connection.alias)
+    ) {
+      reservedByServer.set(remote.id, connection.alias);
+      aliasOwners.set(connection.alias, remote.id);
+    }
+  }
+
   const desired: Desired[] = [...snapshot.servers]
     .sort((a, b) => a.id.localeCompare(b.id))
     .map(server => {
-      const base = aliasFromName(server.name);
-      let alias = base;
-      for (let n = 2; usedRemoteAliases.has(alias); n++) {
-        alias = `${base}-${n}`;
+      let alias = reservedByServer.get(server.id);
+      if (!alias) {
+        const base = aliasFromName(server.name);
+        alias = base;
+        for (let n = 2; aliasOwners.has(alias); n++) {
+          alias = `${base}-${n}`;
+        }
+        aliasOwners.set(alias, server.id);
       }
-      usedRemoteAliases.add(alias);
       const { keyPath, warning } = describeKey(server, alias, snapshot, keyMap, options.exists, options.vaultKeys);
       return {
         server,
@@ -347,6 +378,10 @@ export const planSync = (
 };
 
 export interface SyncOptions {
+  /**
+   * Global budget for the HTTP fetch (all requests together), not per
+   * request. The key-authorization phase has its own budget afterwards.
+   */
   timeoutMs?: number;
   fetchImpl?: FetchLike;
   config?: LinkConfig;
@@ -355,6 +390,13 @@ export interface SyncOptions {
    * that failed within the last day and caps the time spent; `off` skips it.
    */
   authorize?: 'all' | 'auto' | 'off';
+  /**
+   * On-demand refresh for a missing alias: record `lastAliasMissAt` instead of
+   * `lastSyncAt`, so a later auto-sync still authorizes keys.
+   */
+  aliasMiss?: boolean;
+  /** Test hook: cap the automatic authorization budget. */
+  authorizeBudgetMs?: number;
   /** Test hook: use this key instead of the one next to the store. */
   deviceKey?: DeviceKey;
 }
@@ -372,12 +414,20 @@ const AUTHORIZE_CONCURRENCY = 4;
 interface AuthorizeOutcome {
   ok: Set<string>;
   failed: Map<string, Error>;
+  /**
+   * Never sent because the budget ran out before reaching them. These are not
+   * failures: no 24 h backoff, retried on the next sync. A fatal error still
+   * marks the remaining servers as failed with that same error (retrying any
+   * of them would fail identically).
+   */
+  skipped: Set<string>;
 }
 
 /**
  * Ask lazybackup to install the device key on each pending server. A missing
  * permission or an old lazybackup fails every server the same way, so the
- * first such error stops further requests.
+ * first such error stops further requests. Items the budget never reached are
+ * reported as skipped, not failed.
  */
 const authorizeServers = async (
   config: LinkConfig,
@@ -385,15 +435,19 @@ const authorizeServers = async (
   deviceKey: DeviceKey,
   options: { budgetMs?: number; fetchImpl?: FetchLike },
 ): Promise<AuthorizeOutcome> => {
-  const outcome: AuthorizeOutcome = { ok: new Set(), failed: new Map() };
+  const outcome: AuthorizeOutcome = { ok: new Set(), failed: new Map(), skipped: new Set() };
   const deadline = options.budgetMs ? Date.now() + options.budgetMs : undefined;
   let fatal: Error | undefined;
   const queue = [...pending];
   const worker = async () => {
     for (let item = queue.shift(); item; item = queue.shift()) {
       const remaining = deadline ? deadline - Date.now() : AUTHORIZE_TIMEOUT_MS;
-      if (fatal || remaining <= 0) {
-        outcome.failed.set(item.serverId, fatal ?? new Error('Skipped: auto-sync ran out of time; `sshya sync` retries it.'));
+      if (fatal) {
+        outcome.failed.set(item.serverId, fatal);
+        continue;
+      }
+      if (remaining <= 0) {
+        outcome.skipped.add(item.serverId);
         continue;
       }
       try {
@@ -425,6 +479,13 @@ const authorizeWarning = (alias: string, err: Error): SyncWarning => {
   };
 };
 
+/** Local failure (for example ssh-keygen): warn, but do not back servers off. */
+const localAuthorizeWarning = (alias: string, err: Error): SyncWarning => ({
+  alias,
+  kind: 'authorize_failed',
+  message: `Could not create this machine's sshya key: ${err.message}`,
+});
+
 /** Fetch from lazybackup and rewrite the local store. Throws LinkFetchError. */
 export const syncLink = async (options: SyncOptions = {}): Promise<SyncReport> => {
   const config = options.config ?? loadLinkConfig();
@@ -432,8 +493,15 @@ export const syncLink = async (options: SyncOptions = {}): Promise<SyncReport> =
     throw new LinkFetchError('No lazybackup link configured.', 'link_unreachable', 'Run `sshya link set <url> --token <token>` first.');
   }
   const attemptAt = Date.now();
+  // One deadline for the whole fetch: /api/servers, /api/ssh-keys, and any
+  // retry share `options.timeoutMs` instead of each getting the full budget.
+  const deadline = options.timeoutMs ? attemptAt + options.timeoutMs : undefined;
   try {
-    const snapshot = await fetchLazybackupSnapshot(config, { timeoutMs: options.timeoutMs, fetchImpl: options.fetchImpl });
+    const snapshot = await fetchLazybackupSnapshot(config, {
+      timeoutMs: options.timeoutMs,
+      deadline,
+      fetchImpl: options.fetchImpl,
+    });
     const local = getConnections();
     const planOptions = { url: config.url, keyMap: config.keyMap, vaultKeys: config.vaultKeys };
     let deviceKey = options.deviceKey ?? readDeviceKey();
@@ -451,26 +519,49 @@ export const syncLink = async (options: SyncOptions = {}): Promise<SyncReport> =
         : pending;
       if (due.length > 0) {
         let outcome: AuthorizeOutcome;
+        let localError: Error | undefined;
         try {
           deviceKey = deviceKey ?? ensureDeviceKey();
-          outcome = await authorizeServers(config, due, deviceKey, {
-            budgetMs: mode === 'auto' ? AUTO_AUTHORIZE_BUDGET_MS : undefined,
-            fetchImpl: options.fetchImpl,
-          });
         } catch (err) {
-          const error = err instanceof Error ? err : new Error(String(err));
-          outcome = { ok: new Set(), failed: new Map(due.map(item => [item.serverId, error])) };
+          localError = err instanceof Error ? err : new Error(String(err));
+        }
+        if (localError) {
+          // A local problem (ssh-keygen, permissions) is not the server's
+          // fault: warn and retry next time instead of a 24 h backoff.
+          outcome = { ok: new Set(), failed: new Map(), skipped: new Set(due.map(item => item.serverId)) };
+        } else {
+          try {
+            outcome = await authorizeServers(config, due, deviceKey!, {
+              budgetMs: mode === 'auto' ? options.authorizeBudgetMs ?? AUTO_AUTHORIZE_BUDGET_MS : undefined,
+              fetchImpl: options.fetchImpl,
+            });
+          } catch (err) {
+            localError = err instanceof Error ? err : new Error(String(err));
+            outcome = { ok: new Set(), failed: new Map(), skipped: new Set(due.map(item => item.serverId)) };
+          }
         }
         if (outcome.ok.size > 0) {
           ({ next, report } = planSync(local, snapshot, { ...planOptions, deviceKey, authorizedIds: outcome.ok }));
         }
         const at = Date.now();
         for (const item of due) {
-          const error = outcome.failed.get(item.serverId);
           if (outcome.ok.has(item.serverId)) {
             report.authorized.push(item.alias);
             delete failures[item.serverId];
-          } else if (error) {
+            continue;
+          }
+          if (outcome.skipped.has(item.serverId)) {
+            // Budget/local error: drop any stale failure and retry next time.
+            delete failures[item.serverId];
+            if (localError) {
+              report.warnings = report.warnings.map(warning =>
+                warning.alias === item.alias ? localAuthorizeWarning(item.alias, localError!) : warning,
+              );
+            }
+            continue;
+          }
+          const error = outcome.failed.get(item.serverId);
+          if (error) {
             failures[item.serverId] = { at, error: error.message };
             report.warnings = report.warnings.map(warning =>
               warning.alias === item.alias ? authorizeWarning(item.alias, error) : warning,
@@ -484,23 +575,49 @@ export const syncLink = async (options: SyncOptions = {}): Promise<SyncReport> =
     if (changed) {
       replaceConnections(next);
     }
-    writeLinkState({
-      lastSyncAt: Date.now(),
-      lastAttemptAt: attemptAt,
-      ...(Object.keys(failures).length > 0 ? { authorizeFailures: failures } : {}),
-    });
+    report.authorizationFailed = report.warnings.some(warning => warning.kind === 'authorize_failed');
+    const now = Date.now();
+    if (options.aliasMiss) {
+      // An alias-miss refresh intentionally does not satisfy the TTL: the next
+      // auto-sync must still run (and authorize the keys it skipped). Drop the
+      // failure/attempt markers (the fetch just succeeded, and a "spawn
+      // pending" marker would otherwise delay that auto-sync) but keep the old
+      // lastSyncAt so the CLI still knows the store has synced before.
+      const {
+        lastError: _lastError,
+        lastAttemptAt: _lastAttemptAt,
+        ...previous
+      } = readLinkState();
+      writeLinkState({
+        ...previous,
+        lastAliasMissAt: now,
+        ...(Object.keys(failures).length > 0 ? { authorizeFailures: failures } : {}),
+      });
+    } else {
+      writeLinkState({
+        lastSyncAt: now,
+        lastAttemptAt: attemptAt,
+        ...(Object.keys(failures).length > 0 ? { authorizeFailures: failures } : {}),
+      });
+    }
     return report;
   } catch (err) {
     const previous = readLinkState();
     writeLinkState({
       ...previous,
       lastAttemptAt: attemptAt,
+      ...(options.aliasMiss ? { lastAliasMissAt: attemptAt } : {}),
       lastError: err instanceof Error ? err.message : String(err),
     });
     throw err;
   }
 };
 
+/**
+ * Automatic refresh budget for the HTTP fetch, global for the whole sync. The
+ * authorization phase that follows has its own budget (`AUTO_AUTHORIZE_BUDGET_MS`),
+ * so a first foreground refresh can take up to ~3 s + 10 s plus key generation.
+ */
 const AUTO_SYNC_TIMEOUT_MS = 3_000;
 
 /**
@@ -509,9 +626,14 @@ const AUTO_SYNC_TIMEOUT_MS = 3_000;
  * Returns the report when a sync actually ran.
  */
 export const autoSync = async (
-  options: { onError?: (err: unknown) => void; fetchImpl?: FetchLike } = {},
+  options: {
+    onError?: (err: unknown) => void;
+    fetchImpl?: FetchLike;
+    /** Only the detached `__sync` child sets this; see `autoSyncDue`. */
+    ignoreRecentAttempt?: boolean;
+  } = {},
 ): Promise<SyncReport | undefined> => {
-  const gate = autoSyncDue();
+  const gate = autoSyncDue({ ignoreRecentAttempt: options.ignoreRecentAttempt });
   if (!gate.due || !gate.config) {
     return undefined;
   }

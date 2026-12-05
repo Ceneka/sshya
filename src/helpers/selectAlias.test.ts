@@ -3,7 +3,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { findAliasSuggestions, resolveAliasForCommand } from './selectAlias';
-import { saveLinkConfig } from '../link/config';
+import { readLinkState, saveLinkConfig, writeLinkState } from '../link/config';
+import { autoSyncDue } from '../link/sync';
 
 let previousDb: string | undefined;
 let previousJson: string | undefined;
@@ -190,6 +191,89 @@ describe('resolveAliasForCommand with a lazybackup link', () => {
       const result = await resolveAliasForCommand('new-server', { json: true });
 
       expect(result.ok).toBe(false);
+      expect(calls).toBe(1);
+      expect(readLinkState().lastAliasMissAt).toBeNumber();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('a fresh sync makes an alias miss local (no network)', async () => {
+    writeStore(['mine']);
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok', ttlSeconds: 300 });
+    writeLinkState({ lastSyncAt: Date.now(), lastAttemptAt: Date.now() });
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return jsonResponse([]);
+    }) as unknown as typeof fetch;
+
+    try {
+      const result = await resolveAliasForCommand('typo', { json: true });
+      expect(result.ok).toBe(false);
+      expect(calls).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('TTL 0 disables the alias-miss refresh', async () => {
+    writeStore(['mine']);
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok', ttlSeconds: 0 });
+    writeLinkState({ lastSyncAt: 1 });
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return jsonResponse([]);
+    }) as unknown as typeof fetch;
+
+    try {
+      const result = await resolveAliasForCommand('typo', { json: true });
+      expect(result.ok).toBe(false);
+      expect(calls).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('an alias miss has its own 30 s backoff and does not satisfy the sync TTL', async () => {
+    writeStore(['mine']);
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok', ttlSeconds: 300 });
+    writeLinkState({ lastSyncAt: 1 });
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls++;
+      if (url.endsWith('/api/servers')) {
+        return jsonResponse([{
+          id: 's1',
+          name: 'New Server',
+          host: '10.0.0.2',
+          username: 'root',
+          authType: 'key',
+          systemKeyPath: null,
+        }]);
+      }
+      throw new Error(`unexpected ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const first = await resolveAliasForCommand('new-server', { json: true });
+      expect(first.ok).toBe(true);
+      expect(calls).toBe(1);
+
+      const state = readLinkState();
+      expect(state.lastAliasMissAt).toBeNumber();
+      // Deliberately unchanged: the next auto-sync still runs (and authorizes).
+      expect(state.lastSyncAt).toBe(1);
+      expect(autoSyncDue({ now: Date.now() }).due).toBe(true);
+
+      // A second typo within 30 s stays local.
+      const second = await resolveAliasForCommand('another-typo', { json: true });
+      expect(second.ok).toBe(false);
       expect(calls).toBe(1);
     } finally {
       globalThis.fetch = originalFetch;

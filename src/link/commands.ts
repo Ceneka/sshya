@@ -3,6 +3,7 @@ import { getConnections, replaceConnections } from '../database';
 import { jsonEnabled, printJson } from '../output';
 import {
   DEFAULT_TTL_SECONDS,
+  clearLinkState,
   deleteLinkConfig,
   getLinkConfigPath,
   loadLinkConfig,
@@ -13,7 +14,7 @@ import {
   type LinkConfig,
 } from './config';
 import fs from 'fs';
-import { expandHomePath } from '../database';
+import { expandHomePath } from '../dbPath';
 import { getDeviceKeyPath, readDeviceKey } from './deviceKey';
 import { fetchLazybackupSnapshot, LinkFetchError, updateAuthorizedKey, type LazybackupSshKey } from './lazybackup';
 import { syncLink, type SyncReport } from './sync';
@@ -90,7 +91,13 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
 
   let token = options.token;
   if (options.tokenStdin) {
-    token = await readStdin();
+    const stdinToken = await readStdin();
+    // An empty pipe (typo, `pass` cancelled) must never erase the stored token.
+    if (!stdinToken) {
+      failLink(json, new Error('--token-stdin received no token on stdin; the stored token was left unchanged.'));
+      return;
+    }
+    token = stdinToken;
   }
 
   let ttlSeconds = previous?.ttlSeconds;
@@ -122,6 +129,13 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
     return;
   }
   saveLinkConfig(config);
+  // A different lazybackup instance has its own server ids; keeping the old
+  // state (including authorizeFailures) would be misleading. This also covers
+  // `--no-sync`, which would otherwise leave a stale state file behind.
+  const sameUrl = Boolean(previous) && previous!.url.replace(/\/+$/, '') === targetUrl;
+  if (!sameUrl) {
+    clearLinkState();
+  }
 
   if (options.sync === false) {
     if (json) {
@@ -229,20 +243,30 @@ export async function linkShowCommand(options: { json?: boolean } = {}): Promise
 /**
  * Remove this machine's key from every linked server lazybackup installed it
  * on, and turn authorizing off so the next sync does not put it back.
+ *
+ * Servers that recorded a *different* fingerprint (a rotated key, or a key
+ * whose private half is gone) cannot be revoked from here: the old public key
+ * is not derivable. They are reported as `unrevoked` with `ok: false` instead
+ * of a false success.
  */
 export async function linkRevokeCommand(options: { json?: boolean } = {}): Promise<void> {
   const json = jsonEnabled(options.json);
   const config = loadLinkConfig();
-  const stored = readStoredLinkConfig();
-  if (!config || !stored) {
+  if (!config) {
     failLink(json, new Error('No lazybackup link configured. Run `sshya link set <url> --token <token>` first.'));
     return;
   }
+  // Env-only links have no file yet; persist the opt-out (and the URL) so the
+  // next sync does not authorize the key again.
+  const stored = readStoredLinkConfig() ?? { url: config.url };
   saveLinkConfig({ ...stored, authorizeKeys: false });
 
   const deviceKey = readDeviceKey();
   const connections = getConnections();
   const targets = deviceKey ? connections.filter(c => c.link?.deviceKey === deviceKey.fingerprint) : [];
+  const unrevoked = connections
+    .filter(c => c.link?.deviceKey && c.link.deviceKey !== deviceKey?.fingerprint)
+    .map(c => ({ alias: c.alias, deviceKey: c.link!.deviceKey! }));
   const revoked: string[] = [];
   const failed: Array<{ alias: string; error: string; errorKind?: string }> = [];
   for (const connection of targets) {
@@ -265,23 +289,36 @@ export async function linkRevokeCommand(options: { json?: boolean } = {}): Promi
   if (revoked.length > 0) {
     replaceConnections(connections);
   }
-  if (failed.length > 0) {
+  const ok = failed.length === 0 && unrevoked.length === 0;
+  const hint = unrevoked.length > 0
+    ? 'Some servers still have an older sshya key that this machine no longer holds; remove it by hand in lazybackup (server → authorized_keys).'
+    : undefined;
+  if (!ok) {
     process.exitCode = 1;
   }
   if (json) {
-    printJson({ ok: failed.length === 0, authorizeKeys: false, revoked, failed });
+    printJson({ ok, authorizeKeys: false, revoked, failed, unrevoked, ...(hint ? { hint } : {}) });
     return;
   }
-  if (targets.length === 0) {
+  if (targets.length === 0 && unrevoked.length === 0) {
     console.log('No linked server has this machine\'s sshya key.');
   }
   for (const alias of revoked) console.log(chalk.green(`  - ${alias}: key removed`));
   for (const item of failed) console.log(chalk.red(`  ! ${item.alias}: ${item.error}`));
+  for (const item of unrevoked) {
+    console.log(chalk.yellow(`  ! ${item.alias}: recorded key ${item.deviceKey} is not this machine's current key`));
+  }
+  if (hint) {
+    console.log(chalk.grey(hint));
+  }
   console.log(chalk.grey('Authorizing is now off; turn it back on with `sshya link set --authorize`.'));
 }
 
 export async function linkUnsetCommand(options: { purge?: boolean; json?: boolean } = {}): Promise<void> {
   const json = jsonEnabled(options.json);
+  // Only the URL is required for a link; the token can stay in the environment
+  // (or be unnecessary for an open instance).
+  const envConfigured = Boolean(process.env.SSHYA_LINK_URL?.trim());
   const removedConfig = deleteLinkConfig();
   const connections = getConnections();
   const linked = connections.filter(connection => connection.link).map(connection => connection.alias);
@@ -294,11 +331,24 @@ export async function linkUnsetCommand(options: { purge?: boolean; json?: boolea
   if (linked.length > 0) {
     replaceConnections(next);
   }
+  // An env-only link has no file to remove; even with a stored link deleted,
+  // the server list comes back on the next sync unless the environment is
+  // cleared too.
+  const envRemains = envConfigured;
   if (json) {
-    printJson({ ok: true, unlinked: removedConfig, [options.purge ? 'removed' : 'detached']: linked });
+    printJson({
+      ok: true,
+      unlinked: removedConfig,
+      ...(envRemains ? { linkedFromEnv: true, hint: 'SSHYA_LINK_URL/SSHYA_LINK_TOKEN still configure a link.' } : {}),
+      [options.purge ? 'removed' : 'detached']: linked,
+    });
     return;
   }
-  console.log(chalk.green(removedConfig ? 'Link removed.' : 'No link was configured.'));
+  if (envRemains) {
+    console.log(chalk.yellow('SSHYA_LINK_URL is still set, so the link stays active from the environment.'));
+  } else {
+    console.log(chalk.green(removedConfig ? 'Link removed.' : 'No link was configured.'));
+  }
   if (linked.length > 0) {
     console.log(
       options.purge
@@ -331,11 +381,12 @@ export interface LinkKeyOptions {
 export async function linkKeyCommand(query: string | undefined, keyPath: string | undefined, options: LinkKeyOptions = {}): Promise<void> {
   const json = jsonEnabled(options.json);
   const config = loadLinkConfig();
-  const stored = readStoredLinkConfig();
-  if (!config || !stored) {
+  if (!config) {
     failLink(json, new Error('No lazybackup link configured. Run `sshya link set <url> --token <token>` first.'));
     return;
   }
+  // Env-only links have no file yet; mappings still need somewhere to live.
+  const stored = readStoredLinkConfig() ?? { url: config.url };
 
   let snapshot;
   try {

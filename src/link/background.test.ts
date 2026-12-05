@@ -15,7 +15,7 @@ import {
   spawnBackgroundSync,
 } from './background';
 import { autoSyncDue, type AutoSyncGate } from './sync';
-import type { LinkConfig } from './config';
+import { readLinkState, type LinkConfig } from './config';
 
 const ENV_KEYS = [
   'SSHYA_DB',
@@ -110,13 +110,24 @@ describe('spawnBackgroundSync', () => {
   test('launches the hidden command detached with the inherited environment', () => {
     const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
     let unrefs = 0;
+    let errorHandler: (() => void) | undefined;
     const fakeSpawn = ((command: string, args: readonly string[], options: Record<string, unknown>) => {
       calls.push({ command, args, options });
-      return { unref: () => { unrefs++; } };
+      return {
+        on: (event: string, handler: () => void) => {
+          if (event === 'error') errorHandler = handler;
+        },
+        unref: () => { unrefs++; },
+      };
     }) as unknown as typeof spawn;
     const env = { SSHYA_DB: '/tmp/isolated/sshm.json' };
 
-    expect(spawnBackgroundSync('/cli/index.js', { spawnImpl: fakeSpawn, execPath: '/bin/node', env })).toBe(true);
+    expect(spawnBackgroundSync('/cli/index.js', {
+      spawnImpl: fakeSpawn,
+      execPath: '/bin/node',
+      env,
+      exists: () => true,
+    })).toBe(true);
     expect(calls).toEqual([
       {
         command: '/bin/node',
@@ -125,6 +136,8 @@ describe('spawnBackgroundSync', () => {
       },
     ]);
     expect(unrefs).toBe(1);
+    expect(typeof errorHandler).toBe('function');
+    expect(() => errorHandler?.()).not.toThrow();
     expect(BACKGROUND_SYNC_COMMAND).toBe('__sync');
   });
 
@@ -132,7 +145,47 @@ describe('spawnBackgroundSync', () => {
     const fakeSpawn = (() => {
       throw new Error('nope');
     }) as unknown as typeof spawn;
-    expect(spawnBackgroundSync('/cli/index.js', { spawnImpl: fakeSpawn })).toBe(false);
+    expect(spawnBackgroundSync('/cli/index.js', { spawnImpl: fakeSpawn, exists: () => true })).toBe(false);
+  });
+
+  test('a missing entry is not spawned and still records the attempt', () => {
+    let spawned = 0;
+    const fakeSpawn = (() => {
+      spawned++;
+      throw new Error('should not be called');
+    }) as unknown as typeof spawn;
+
+    expect(spawnBackgroundSync('/missing/index.js', {
+      spawnImpl: fakeSpawn,
+      exists: () => false,
+    })).toBe(false);
+    expect(spawned).toBe(0);
+    expect(readLinkState().lastAttemptAt).toBeNumber();
+  });
+
+  test('the recorded attempt backs off auto-sync for a minute, except in the child', () => {
+    const now = Date.now();
+    expect(autoSyncDue({
+      config,
+      state: { lastSyncAt: 0, lastAttemptAt: now },
+      now,
+      env: {},
+    })).toMatchObject({ due: false, reason: 'backoff' });
+
+    expect(autoSyncDue({
+      config,
+      state: { lastSyncAt: 0, lastAttemptAt: now, lastError: 'offline' },
+      now,
+      env: {},
+    })).toMatchObject({ due: false, reason: 'backoff' });
+
+    expect(autoSyncDue({
+      config,
+      state: { lastSyncAt: 0, lastAttemptAt: now, lastError: 'offline' },
+      now,
+      env: {},
+      ignoreRecentAttempt: true,
+    })).toMatchObject({ due: true, reason: 'due' });
   });
 });
 

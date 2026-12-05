@@ -69,7 +69,9 @@ export const backgroundSyncCommand = async (): Promise<void> => {
   }
   try {
     const { autoSync } = await import('./sync');
-    await autoSync();
+    // The parent recorded `lastAttemptAt` right before spawning this child;
+    // that marker is for other commands, not for the child itself.
+    await autoSync({ ignoreRecentAttempt: true });
   } catch {
     // autoSync already swallows errors; never print from the background child.
   } finally {
