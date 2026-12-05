@@ -169,7 +169,7 @@ program
   .option('-d, --download', 'Copy from the remote host to a local destination')
   .option('-r, --recursive', 'Copy directories recursively')
   .option('-p, --preserve', 'Preserve modification times, access times, and modes')
-  .option('--timeout <seconds>', 'Abort the transfer after this many seconds')
+  .option('--timeout <seconds>', 'Abort the transfer after this many seconds (0 disables the 300s non-interactive default)', parseTimeoutSeconds)
   .option('--no-reuse', 'Open a fresh connection instead of reusing the pooled one')
   .option('--accept-new-host-key', 'Trust an unknown host key on first contact (TOFU)')
   .option('--strict-host-key', 'Fail if the host key is not already known')
@@ -189,7 +189,9 @@ program
       download: !!options.download,
       recursive: !!options.recursive,
       preserve: !!options.preserve,
-      timeoutMs: secondsToMs(options.timeout),
+      // parseTimeoutSeconds validated the value; keep an explicit 0 so it can
+      // disable the non-interactive default (secondsToMs maps 0 to undefined).
+      timeoutMs: options.timeout === undefined ? undefined : Math.round(Number(options.timeout) * 1000),
       reuse: options.reuse !== false,
       hostKeyChecking: await resolveHostKeyChecking(options),
       json: !!options.json,
