@@ -148,24 +148,29 @@ export interface RemoteCommandOptions {
 
 /**
  * Build the single string OpenSSH passes to the remote login shell.
+ *
+ * The `cd` gets its own line with `|| exit 1` instead of `cd ... && <command>`:
+ * the command is a whole script, so `&&` would only guard its first line and a
+ * failed cd would run the remaining lines in `$HOME`, reporting their matches
+ * or exit status as if the directory had been entered. `exit 1` fails the
+ * whole shell, keeps cd's own stderr, and leaves the caller's command byte for
+ * byte (heredocs and a missing final newline included).
  */
 export const buildRemoteCommandLine = (
   connection: Connection,
   command: string,
   options: RemoteCommandOptions = {},
 ): string => {
-  const parts: string[] = [];
   const remotePath = connection.remote_path?.trim();
+  const hasCommand = command.trim().length > 0;
 
   if (options.cwd !== false && remotePath) {
     // `--` keeps a path that starts with `-` from being parsed as a cd option.
-    parts.push(`cd -- ${quoteRemotePath(remotePath)}`);
-  }
-  if (command.trim().length > 0) {
-    parts.push(command);
+    const cd = `cd -- ${quoteRemotePath(remotePath)}`;
+    return hasCommand ? `${cd} || exit 1\n${command}` : cd;
   }
 
-  return parts.join(' && ');
+  return command;
 };
 
 /**

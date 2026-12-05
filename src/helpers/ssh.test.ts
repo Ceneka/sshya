@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'child_process';
 import { getControlDir } from './control';
 import {
   buildInteractiveSshArgs,
@@ -73,12 +74,12 @@ describe('buildSshArgs', () => {
 describe('buildRemoteCommandLine', () => {
   test('quotes the remote path and preserves the command', () => {
     const line = buildRemoteCommandLine({ ...connection, remote_path: "/srv/it's here" }, 'ls -la');
-    expect(line).toBe("cd -- '/srv/it'\\''s here' && ls -la");
+    expect(line).toBe("cd -- '/srv/it'\\''s here' || exit 1\nls -la");
   });
 
   test('does not let a leading dash turn cd into an option', () => {
     expect(buildRemoteCommandLine({ ...connection, remote_path: '-srv/app' }, 'pwd'))
-      .toBe('cd -- -srv/app && pwd');
+      .toBe('cd -- -srv/app || exit 1\npwd');
   });
 
   test('can skip cwd', () => {
@@ -88,7 +89,28 @@ describe('buildRemoteCommandLine', () => {
 
   test('expands a home-relative remote path instead of quoting the tilde', () => {
     expect(buildRemoteCommandLine({ ...connection, remote_path: '~/srv it' }, 'pwd'))
-      .toBe(`cd -- "$HOME"/'srv it' && pwd`);
+      .toBe(`cd -- "$HOME"/'srv it' || exit 1\npwd`);
+  });
+
+  test('leaves a multi-line script byte for byte after the cd guard', () => {
+    const script = "cat <<'EOF'\nhello\nEOF";
+    expect(buildRemoteCommandLine({ ...connection, remote_path: '/srv' }, script))
+      .toBe(`cd -- /srv || exit 1\n${script}`);
+    // No trailing newline: the guard must not depend on the command ending
+    // with one, or a final line could be swallowed by the shell.
+    expect(buildRemoteCommandLine({ ...connection, remote_path: '/srv' }, 'printf x'))
+      .toBe('cd -- /srv || exit 1\nprintf x');
+  });
+
+  test('a failed cd fails the whole script instead of running it in $HOME', () => {
+    const line = buildRemoteCommandLine(
+      { ...connection, remote_path: '/nonexistent/sshya-ssh-test' },
+      'echo first\necho second',
+    );
+    const result = spawnSync('sh', ['-c', line], { encoding: 'utf8' });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('cd');
   });
 });
 

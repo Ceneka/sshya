@@ -100,14 +100,15 @@ const versionAtLeast = (version: [number, number], major: number, minor: number)
  * so spaces, quotes, `$()` and other metacharacters are literal and cannot
  * execute anything.
  *
- * `scp -s` was added in OpenSSH 8.7 and removed again in 9.0, when SFTP became
- * the default. Probe the exact binary copy will spawn with `-s`: without
- * operands it only prints usage, so the option cluster tells us which client
- * this is. `s` means 8.7-8.9; `O` without `s` means 9.0+ (the legacy opt-out
- * exists but the SFTP opt-in is gone). When the probe yields no usage line
- * (for example a wrapper or a fake test binary), fall back to `ssh -V` from
- * the same OpenSSH installation to recognize 9.0+. Everything else stays on
- * the legacy protocol.
+ * `scp -s` was added in OpenSSH 8.7 to opt into SFTP, and SFTP became the
+ * default in 9.0; `-s` still exists there (and `-O` opts back into the legacy
+ * protocol). Probe the exact binary copy will spawn with `-s`: without operands
+ * it only prints usage, so the option cluster tells us which client this is.
+ * `s` means the client accepts the SFTP opt-in (8.7+); `O` without `s` means a
+ * 9.0+ client whose usage line no longer advertises `-s`. When the probe yields
+ * no usage line (for example a wrapper or a fake test binary), fall back to
+ * `ssh -V` from the same OpenSSH installation to recognize 9.0+. Everything
+ * else stays on the legacy protocol.
  */
 export const scpProtocol = (): ScpProtocol => {
     const scp = scpBinary();
@@ -443,6 +444,19 @@ export const executeCopy = (
                 // eligible (they only run for 255 or null/undefined) instead of
                 // hiding them behind scp's exit code.
                 : classifySshError(stderr, { timedOut, exitCode: exitCode === 0 ? 0 : undefined, timeoutMs });
+            // A silent failure (scp exited non-zero without stderr) leaves
+            // classifySshError undefined because the real code was hidden.
+            // Build a stable generic failure so the caller still gets an
+            // errorKind and hint with the actual exit code.
+            const silentFailure = failure === undefined && !ok
+                ? {
+                    kind: 'unknown' as SshErrorKind,
+                    hint: exitCode === null
+                        ? 'scp exited without a status or stderr output. Check the connection with `sshya doctor --probe` and retry with a terminal to see scp diagnostics.'
+                        : `scp exited with code ${exitCode} without writing to stderr. Check the path, permissions, and free space, or run scp by hand to see its diagnostics.`,
+                }
+                : undefined;
+            const effectiveFailure = failure ?? silentFailure;
 
             resolve({
                 ok,
@@ -452,7 +466,7 @@ export const executeCopy = (
                 stderr,
                 timedOut,
                 durationMs: Date.now() - startedAt,
-                ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+                ...(effectiveFailure ? { errorKind: effectiveFailure.kind, hint: effectiveFailure.hint } : {}),
             });
         };
 

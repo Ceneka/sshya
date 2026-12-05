@@ -22,6 +22,7 @@ import path from 'path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
+import { isTransportErrorKind } from '../helpers/errors';
 import { quoteRemotePath, quoteShellArg } from '../helpers/shell';
 import { resolveMcpHostKeyChecking } from '../helpers/ssh';
 import { aliasNotFound } from './aliasErrors';
@@ -75,20 +76,6 @@ const WRITE_CAPTURE_BYTES = 16 * 1024;
 const GREP_HINT = 'Check the pattern and search path: use a valid extended regex (fixed: true for literals) and an existing path.';
 const GREP_INVALID_PATTERN_HINT = 'The pattern is not a valid extended regex. Escape characters such as ( ) [ ] { } + ? | . * \\ or set fixed: true for a literal search.';
 const DEFAULT_GREP_EXCLUDES = ['.git', 'node_modules'];
-
-/** Failure kinds that mean the SSH transport itself failed, not grep. */
-const SSH_LAYER_ERROR_KINDS = new Set([
-  'ssh-missing',
-  'host-key',
-  'host-key-changed',
-  'dns',
-  'refused',
-  'timeout',
-  'auth',
-  'key',
-  'network',
-  'shell',
-]);
 
 /** Tag every response with a per-call sentinel so file content cannot spoof it. */
 const newSentinel = (): string => `__sshya_mcp_${randomUUID().replace(/-/g, '')}__`;
@@ -160,11 +147,18 @@ const followSymlinkLines = (variable: string, onUnresolved: string): string[] =>
  * remote host has. The same preference order runs on read and verify, so both
  * sides always use the same tool; BusyBox commonly lacks `cksum`, and minimal
  * images may only ship `md5sum`/`sha256sum`/`sum`.
+ *
+ * `__sshya_ck_found` separates "no tool installed" (`missing_tool`) from "a
+ * tool exists but could not read the file" (for example it was removed between
+ * the guard and the checksum), which must be reported as a conflict so the
+ * caller re-reads instead of giving up on the host.
  */
 const checksumLines = (variable: string): string[] => [
   '__sshya_ck=',
+  '__sshya_ck_found=',
   'for __sshya_tool in cksum md5sum sha256sum sum; do',
   'command -v "$__sshya_tool" >/dev/null 2>&1 || continue',
+  '__sshya_ck_found=1',
   `__sshya_ck=$("$__sshya_tool" < "$${variable}") || __sshya_ck=`,
   '__sshya_ck=${__sshya_ck%% *}',
   '[ -n "$__sshya_ck" ] && break',
@@ -367,6 +361,12 @@ const fileErrorInfo = (kind: string, remotePath: string): FileErrorInfo => {
         errorKind: 'missing_tool',
         hint: 'Install coreutils or BusyBox on the remote host, or replace the whole file with write_remote_file.',
       };
+    case 'checksum_failed':
+      return {
+        message: `A checksum tool is installed but could not read ${remotePath}; the file may have been removed or become unreadable.`,
+        errorKind: 'conflict',
+        hint: 'Nothing was written. Re-read the file with read_remote_file and retry the edit.',
+      };
     case 'file_too_large':
       return {
         message: `Remote file is larger than the ${MAX_EDIT_FILE_BYTES} byte edit limit: ${remotePath}`,
@@ -452,21 +452,37 @@ const truncateToBytes = (text: string, maxBytes: number): string => {
   return trimIncompleteTail(slice).toString('utf8');
 };
 
+interface ByteWindow {
+  text: string;
+  /** Bytes before this window were dropped. */
+  truncated: boolean;
+  /** The first line is a fragment: its beginning is outside the window. */
+  partial: boolean;
+}
+
 /**
  * Keep the last bytes of `buffer` for a `tail` read, starting on a line
- * boundary so the caller never sees a half line from the middle of the file. A
- * body that is one long line keeps its bytes (there is no boundary to align
- * to). Working on bytes keeps a cut inside a multibyte character from turning
- * into U+FFFD.
+ * boundary so the caller never sees a half line from the middle of the file.
+ *
+ * `buffer` should hold up to `maxBytes + 1` bytes: the byte just before the
+ * window says whether the cut already landed on a boundary. A `\n` there means
+ * the window starts at the beginning of a line, so all `maxBytes` bytes are
+ * kept (a byte-exact cut is not a reason to drop a complete line).
+ *
+ * When the window starts mid-line, the incomplete first line is dropped. If
+ * nothing complete remains (one very long line), the fragment is returned with
+ * `partial` set instead of an empty body: losing the line silently is worse
+ * than telling the caller to raise `maxBytes`.
  */
-const truncateBufferFromEnd = (
-  buffer: Buffer,
-  maxBytes: number,
-): { text: string; truncated: boolean } => {
+const truncateBufferFromEnd = (buffer: Buffer, maxBytes: number): ByteWindow => {
   if (buffer.length <= maxBytes) {
-    return { text: buffer.toString('utf8'), truncated: false };
+    return { text: buffer.toString('utf8'), truncated: false, partial: false };
   }
-  let slice = buffer.subarray(buffer.length - maxBytes);
+  const windowStart = buffer.length - maxBytes;
+  if (buffer[windowStart - 1] === 0x0a) {
+    return { text: buffer.subarray(windowStart).toString('utf8'), truncated: true, partial: false };
+  }
+  let slice = buffer.subarray(windowStart);
   // A byte cut can land inside a multibyte character; drop the continuation
   // bytes so decoding does not produce U+FFFD.
   let start = 0;
@@ -475,10 +491,19 @@ const truncateBufferFromEnd = (
   }
   slice = slice.subarray(start);
   const newline = slice.indexOf(0x0a);
-  return {
-    text: (newline >= 0 ? slice.subarray(newline + 1) : slice).toString('utf8'),
-    truncated: true,
-  };
+  if (newline < 0) {
+    return slice.length === 0
+      ? { text: '', truncated: true, partial: false }
+      : { text: slice.toString('utf8'), truncated: true, partial: true };
+  }
+  const complete = slice.subarray(newline + 1);
+  if (complete.length === 0) {
+    const fragment = slice.subarray(0, newline);
+    return fragment.length === 0
+      ? { text: '', truncated: true, partial: false }
+      : { text: fragment.toString('utf8'), truncated: true, partial: true };
+  }
+  return { text: complete.toString('utf8'), truncated: true, partial: false };
 };
 
 const lineNumberAt = (text: string, offset: number): number => {
@@ -594,6 +619,26 @@ const rawContentAfterSentinel = (buffer: Buffer, sentinel: string): Buffer | und
   return second < 0 ? undefined : buffer.subarray(second + marker.length);
 };
 
+/**
+ * Split raw NUL-separated stdout. Fields are decoded one by one so bytes are
+ * never run through a lossy whole-buffer string, and an unterminated final
+ * field (a record cut by the output cap) stays distinguishable.
+ */
+const splitNulFields = (buffer: Buffer): string[] => {
+  const fields: string[] = [];
+  let start = 0;
+  for (let index = 0; index < buffer.length; index += 1) {
+    if (buffer[index] === 0x00) {
+      fields.push(buffer.subarray(start, index).toString('utf8'));
+      start = index + 1;
+    }
+  }
+  if (start < buffer.length) {
+    fields.push(buffer.subarray(start).toString('utf8'));
+  }
+  return fields;
+};
+
 export const registerFileTools = async (server: McpServer, policy: McpPolicy): Promise<void> => {
   // Interactive/MCP-only dependency: keep zod out of the CLI startup path.
   const { z } = await import('zod');
@@ -683,29 +728,63 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       const rawBody = parts.slice(2).join(`${sentinel}\n`);
       let body: string;
       let byteTruncated: boolean;
+      let partialLine = false;
       if (tail !== undefined) {
         const rawTail = result.stdoutBuffer === undefined
           ? undefined
           : rawContentAfterSentinel(result.stdoutBuffer, sentinel);
-        const trimmed = truncateBufferFromEnd(rawTail ?? Buffer.from(rawBody, 'utf8'), byteLimit);
-        body = trimmed.text;
-        byteTruncated = trimmed.truncated || result.stdoutTruncated;
+        const window = truncateBufferFromEnd(rawTail ?? Buffer.from(rawBody, 'utf8'), byteLimit);
+        body = window.text;
+        partialLine = window.partial;
+        byteTruncated = window.truncated || result.stdoutTruncated;
       } else {
         byteTruncated = Buffer.byteLength(rawBody, 'utf8') > byteLimit || result.stdoutTruncated;
         body = truncateToBytes(rawBody, byteLimit);
+        if (byteTruncated && body.length > 0 && !body.endsWith('\n')) {
+          // The byte cap cut the body inside a line, so the last line is a
+          // fragment. Return complete lines and point nextOffset at the
+          // fragment (no bytes of it are lost); keep it only when nothing
+          // complete fits, because re-reading the same offset would loop.
+          const pieces = body.split('\n');
+          if (pieces.length > 1) {
+            pieces.pop();
+            body = `${pieces.join('\n')}\n`;
+          } else {
+            partialLine = true;
+          }
+        }
       }
+
       const endsWithNewline = body.endsWith('\n');
       const lines = body === ''
         ? []
         : body.split('\n').slice(0, endsWithNewline ? -1 : undefined);
-      const firstLine = tail !== undefined
-        ? Math.max(1, totalLines - lines.length + 1)
-        : startLine;
-      const lastLine = lines.length > 0
-        ? (tail !== undefined ? totalLines : firstLine + lines.length - 1)
-        : firstLine - 1;
-      const hasMore = lines.length > 0 && lastLine < totalLines;
+      let firstLine: number;
+      let lastLine: number;
+      let hasMore: boolean;
+      if (tail !== undefined) {
+        firstLine = partialLine
+          ? Math.max(1, totalLines)
+          : Math.max(1, totalLines - lines.length + 1);
+        lastLine = lines.length > 0
+          ? (partialLine ? firstLine : totalLines)
+          : firstLine - 1;
+        hasMore = false;
+      } else {
+        firstLine = startLine;
+        lastLine = lines.length > 0 ? firstLine + lines.length - 1 : firstLine - 1;
+        hasMore = lines.length > 0 && lastLine < totalLines;
+      }
       const truncated = byteTruncated || hasMore;
+      // A partial line cannot be continued with nextOffset: the rest of that
+      // line is still ahead, and asking for the next line would skip it (or
+      // loop on the same offset). Point the caller at maxBytes instead.
+      const nextOffset = hasMore && !partialLine ? lastLine + 1 : undefined;
+      const hint = partialLine
+        ? `Line ${lastLine} is longer than maxBytes (${byteLimit}); raise maxBytes to read it in full.`
+        : totalLines > 0 && lines.length === 0 && startLine > totalLines
+          ? `offset ${startLine} is past the end of the file (${totalLines} lines).`
+          : undefined;
 
       const width = Math.max(4, String(Math.max(lastLine, firstLine)).length);
       const content = lineNumbers === false
@@ -723,10 +802,9 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         totalLines,
         truncated,
         hasMore,
-        ...(hasMore ? { nextOffset: lastLine + 1 } : {}),
-        ...(totalLines > 0 && startLine > totalLines
-          ? { hint: `offset ${startLine} is past the end of the file (${totalLines} lines).` }
-          : {}),
+        ...(nextOffset !== undefined ? { nextOffset } : {}),
+        ...(partialLine ? { partialLine: true } : {}),
+        ...(hint ? { hint } : {}),
       });
     },
   );
@@ -791,6 +869,9 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
 
       const result = await runRemote(connection, command, {
         maxOutputBytes: 512 * 1024,
+        // Parse the raw bytes, never the decorated capture string: a file name
+        // or symlink target may itself contain the old truncation marker.
+        captureStdoutBytes: true,
       });
 
       const tag = parseTaggedOutput(result.stdout, sentinel);
@@ -801,17 +882,13 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         return resultFailure(result);
       }
 
-      const fields = result.stdout.split('\0');
-      // A capped stdout keeps the head and appends a truncation marker; drop
-      // everything from the marker on so a partial record cannot become an
-      // entry with the marker as its symlink target.
-      const markerIndex = fields.findIndex(field => field.includes('[sshya] truncated:'));
-      if (markerIndex >= 0) {
-        fields.length = markerIndex;
-      }
-      if (fields[fields.length - 1] === '') {
-        fields.pop();
-      }
+      // Each entry is six NUL-terminated fields, written in one printf. A
+      // capped stdout can end anywhere, so only whole groups of six become
+      // entries: the trailing partial record is dropped and `truncated` is set
+      // from the capture, not from any marker text that a remote file could
+      // imitate.
+      const fields = splitNulFields(result.stdoutBuffer ?? Buffer.from(result.stdout, 'utf8'));
+      const recordCount = Math.floor(fields.length / 6);
       const entries: Array<{
         name: string;
         type: string;
@@ -820,7 +897,8 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         mode?: string;
         target?: string;
       }> = [];
-      for (let index = 0; index + 5 < fields.length; index += 6) {
+      for (let record = 0; record < recordCount; record += 1) {
+        const index = record * 6;
         const [name, type, size, mtime, mode, target] = fields.slice(index, index + 6) as [
           string, string, string, string, string, string,
         ];
@@ -897,8 +975,10 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
 
       const stderrText = result.stderr.trim();
       // `classifySshError` always returns a hint, so its generic fallback would
-      // hide the grep-specific advice. Keep it only for SSH-layer failures.
-      if (!result.ok && SSH_LAYER_ERROR_KINDS.has(result.errorKind ?? '')) {
+      // hide the grep-specific advice. Keep it only for SSH-layer failures
+      // (including algorithm negotiation, `unknown` transport failures, and a
+      // failed cd into remote_path).
+      if (!result.ok && isTransportErrorKind(result.errorKind)) {
         return resultFailure(result);
       }
       // `find` turns an `-exec` grep exit 1 into its own exit 1, so exit 1 with
@@ -1089,7 +1169,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         '__sshya_uid=${__sshya_rest%% *}',
         '__sshya_gid=${__sshya_rest#* }',
         ...checksumLines('__sshya_p'),
-        `if [ -z "$__sshya_ck" ]; then printf '${sentinel}\\nkind\\nmissing_tool\\n'; exit 0; fi`,
+        `if [ -z "$__sshya_ck" ]; then if [ -n "$__sshya_ck_found" ]; then printf '${sentinel}\\nkind\\nchecksum_failed\\n'; else printf '${sentinel}\\nkind\\nmissing_tool\\n'; fi; exit 0; fi`,
         `printf '${sentinel}\\nmeta\\n%s\\n%s\\n%s\\n%s\\n' "$__sshya_mode" "$__sshya_uid" "$__sshya_gid" "$__sshya_ck"`,
         `printf '${sentinel}\\n'`,
         'cat < "$__sshya_p"',
@@ -1241,7 +1321,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         // mode is restored below (a new file would otherwise be 0644).
         'umask 077',
         ...checksumLines('__sshya_p'),
-        `if [ -z "$__sshya_ck" ]; then printf '${sentinel}\\nerr\\nmissing_tool\\n'; exit 0; fi`,
+        `if [ -z "$__sshya_ck" ]; then if [ -n "$__sshya_ck_found" ]; then printf '${sentinel}\\nerr\\nchecksum_failed\\n'; else printf '${sentinel}\\nerr\\nmissing_tool\\n'; fi; exit 0; fi`,
         `if [ "$__sshya_ck" != ${quoteShellArg(checksum)} ]; then printf '${sentinel}\\nerr\\nconflict\\n'; exit 0; fi`,
         `cat > "$__sshya_tmp" || { rm -f "$__sshya_tmp"; printf '${sentinel}\\nerr\\nwrite_failed\\n'; exit 0; }`,
         `[ "$(wc -c < "$__sshya_tmp")" -eq ${updatedBytes} ] || { rm -f "$__sshya_tmp"; printf '${sentinel}\\nerr\\nwrite_failed\\n'; exit 0; }`,

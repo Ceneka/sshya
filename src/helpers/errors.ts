@@ -195,6 +195,32 @@ const remoteRules: Rule[] = [
 const isTransportExit = (exitCode: number | null | undefined): boolean =>
   exitCode === 255 || exitCode === undefined || exitCode === null;
 
+/**
+ * Kinds that mean the SSH client, the transport, or the remote login shell
+ * failed before the requested command could do its job: missing local binary,
+ * host key, negotiation, DNS, TCP, auth, key, network, a shell-less account, or
+ * an unrecognized transport failure (`unknown` only comes from that branch).
+ * Callers that add their own fallback hints (the MCP file tools) must surface
+ * these instead of blaming the utility they ran.
+ */
+const TRANSPORT_ERROR_KINDS: ReadonlySet<SshErrorKind> = new Set<SshErrorKind>([
+  'ssh-missing',
+  'host-key',
+  'host-key-changed',
+  'algorithm',
+  'dns',
+  'refused',
+  'timeout',
+  'auth',
+  'key',
+  'network',
+  'shell',
+  'unknown',
+]);
+
+export const isTransportErrorKind = (kind: string | undefined): boolean =>
+  kind !== undefined && TRANSPORT_ERROR_KINDS.has(kind as SshErrorKind);
+
 export const classifySshError = (
   stderr: string,
   options: ClassifyOptions = {},

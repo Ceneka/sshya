@@ -31,6 +31,7 @@ type ReadResult = {
   truncated: boolean;
   hasMore?: boolean;
   nextOffset?: number;
+  partialLine?: boolean;
   hint?: string;
 };
 
@@ -98,6 +99,8 @@ const findCommand = (name: string): string | undefined => {
   const found = result.status === 0 ? result.stdout.trim() : '';
   return found.length > 0 ? found : undefined;
 };
+
+const cksumBin = findCommand('cksum');
 
 const makeMkfifo = (target: string): boolean => {
   const result = spawnSync('mkfifo', [target]);
@@ -512,6 +515,118 @@ describe('read_remote_file', () => {
       expect(result.data.content.endsWith(`${line}\n`)).toBe(true);
     });
   });
+
+  test('marks a forward line cut by maxBytes as partial and keeps its remainder for the next read', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const long = 'x'.repeat(300);
+    fs.writeFileSync(path.join(dir, 'longline.txt'), `ok\n${long}\nend\n`);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const first = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'longline.txt',
+        maxBytes: 100,
+        lineNumbers: false,
+      });
+      // The complete line before the fragment comes back, and nextOffset points
+      // at the long line rather than past it: no byte of it is lost.
+      expect(first.data).toMatchObject({
+        startLine: 1,
+        endLine: 1,
+        totalLines: 3,
+        truncated: true,
+        hasMore: true,
+        nextOffset: 2,
+      });
+      expect(first.data.partialLine).toBeUndefined();
+      expect(first.data.content).toBe('ok\n');
+
+      const second = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'longline.txt',
+        offset: 2,
+        maxBytes: 100,
+        lineNumbers: false,
+      });
+      // Nothing complete fits, so the fragment is returned as partial with no
+      // nextOffset (that would skip the rest of the line) and a maxBytes hint.
+      expect(second.data).toMatchObject({
+        startLine: 2,
+        endLine: 2,
+        totalLines: 3,
+        truncated: true,
+        partialLine: true,
+        hasMore: true,
+      });
+      expect(second.data.nextOffset).toBeUndefined();
+      expect(second.data.hint).toContain('maxBytes');
+      expect(second.data.content).toBe('x'.repeat(100));
+    });
+  });
+
+  test('keeps a complete line when a tail byte cap lands exactly on a boundary', async () => {
+    useLocalShell();
+    const dir = workDir();
+    // 100 lines of exactly 9 characters plus "\n" = 10 bytes each.
+    const rows = Array.from(
+      { length: 100 },
+      (_, index) => `row ${String(index + 1).padStart(5, '0')}`,
+    );
+    fs.writeFileSync(path.join(dir, 'rows.log'), rows.join('\n') + '\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'rows.log',
+        tail: 100,
+        maxBytes: 100,
+        lineNumbers: false,
+      });
+      // The byte before the 100-byte window is the newline ending row 90, so
+      // all ten complete rows fit instead of the oldest one being dropped.
+      expect(result.data).toMatchObject({
+        startLine: 91,
+        endLine: 100,
+        totalLines: 100,
+        truncated: true,
+        hasMore: false,
+      });
+      expect(result.data.content).toBe(rows.slice(90).join('\n') + '\n');
+      expect(result.data.content.split('\n')).toHaveLength(11);
+    });
+  });
+
+  test('returns a partial line instead of an empty body when one line exceeds maxBytes', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'oneline.txt'), `${'y'.repeat(100)}\n`);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'oneline.txt',
+        tail: 1,
+        maxBytes: 100,
+        lineNumbers: false,
+      });
+      expect(result.data).toMatchObject({
+        totalLines: 1,
+        startLine: 1,
+        endLine: 1,
+        truncated: true,
+        hasMore: false,
+        partialLine: true,
+      });
+      expect(result.data.nextOffset).toBeUndefined();
+      expect(result.data.content).toBe('y'.repeat(99));
+      expect(result.data.hint).toContain('raise maxBytes');
+      expect(result.data.hint).not.toContain('past the end');
+    });
+  });
 });
 
 describe('list_remote_dir', () => {
@@ -558,6 +673,28 @@ describe('list_remote_dir', () => {
         ['plain name.conf', 'file', 2],
         [weird, 'file', 1],
       ]);
+    });
+  });
+
+  test('does not mistake marker-like names or symlink targets for a truncated reply', async () => {
+    useLocalShell();
+    const dir = workDir();
+    // The remote host controls these strings: a name or link target that looks
+    // like sshya's old truncation marker must not hide every entry.
+    const markerName = '[sshya] truncated: evil.conf';
+    fs.writeFileSync(path.join(dir, markerName), 'x');
+    fs.mkdirSync(path.join(dir, 'sub'));
+    fs.symlinkSync(markerName, path.join(dir, 'link'));
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ListResult>(client, 'list_remote_dir', { alias: 'web' });
+      expect(result.isError).toBe(false);
+      expect(result.data.truncated).toBe(false);
+      const byName = new Map(result.data.entries.map(entry => [entry.name, entry]));
+      expect(byName.get(markerName)).toMatchObject({ type: 'file', size: 1 });
+      expect(byName.get('link')).toMatchObject({ type: 'symlink', target: markerName });
+      expect(byName.get('sub')).toMatchObject({ type: 'directory' });
     });
   });
 
@@ -766,6 +903,54 @@ describe('replace_in_remote_file', () => {
       expect(fs.readFileSync(file, 'utf8')).toBe('original\ndrift\n');
     });
   });
+
+  test.skipIf(cksumBin === undefined)(
+    'reports a checksum tool that exists but fails as a conflict, not missing_tool',
+    async () => {
+      const binDir = path.join(tempDir, `fake-checksum-${counter++}`);
+      fs.mkdirSync(binDir);
+      const countFile = path.join(tempDir, `cksum-count-${counter++}`);
+      const failing = '#!/bin/sh\nexit 1\n';
+      for (const tool of ['md5sum', 'sha256sum', 'sum']) {
+        fs.writeFileSync(path.join(binDir, tool), failing, { mode: 0o755 });
+      }
+      // The read fingerprints with cksum; the write verification gets a
+      // failure, and no fallback tool works. That is "the file became
+      // unreadable", not "the host has no checksum tool".
+      fs.writeFileSync(
+        path.join(binDir, 'cksum'),
+        [
+          '#!/bin/sh',
+          `n=$(cat '${countFile}' 2>/dev/null || echo 0)`,
+          'n=$((n + 1))',
+          `echo "$n" > '${countFile}'`,
+          '[ "$n" -gt 1 ] && exit 1',
+          `exec '${cksumBin!}'`,
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      useLocalShellWith('sh', `PATH='${binDir}':"$PATH" `);
+      const dir = workDir();
+      const file = path.join(dir, 'flaky.conf');
+      fs.writeFileSync(file, 'port 80\n');
+      seed('web', dir);
+
+      await withServer({}, async (client) => {
+        const result = await callJson<ToolError>(client, 'replace_in_remote_file', {
+          alias: 'web',
+          path: 'flaky.conf',
+          oldText: 'port 80',
+          newText: 'port 8080',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.data.errorKind).toBe('conflict');
+        expect(result.data.hint).toContain('read_remote_file');
+        expect(result.data.hint).not.toContain('Install coreutils');
+        expect(fs.readFileSync(file, 'utf8')).toBe('port 80\n');
+      });
+    },
+  );
 
   test('preserves file mode across an atomic edit', async () => {
     useLocalShell();
@@ -1286,6 +1471,28 @@ describe('grep_remote', () => {
       expect(invalid.data.hint).toContain('fixed: true');
     });
   });
+
+  test('surfaces SSH-layer failures such as algorithm negotiation, not grep_failed', async () => {
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'ssh-algorithm.sh',
+      [
+        "printf 'Unable to negotiate with 203.0.113.10 port 22: no matching host key type found. Their offer: ssh-rsa\\n' >&2",
+        'exit 255',
+      ].join('\n'),
+    );
+    seed('web', workDir());
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ToolError>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.data.errorKind).toBe('algorithm');
+      expect(result.data.hint).toContain('HostKeyAlgorithms');
+      expect(result.data.hint).not.toContain('fixed: true');
+    });
+  });
 });
 
 describe('stat_remote', () => {
@@ -1335,6 +1542,38 @@ describe('stat_remote', () => {
         ['missing.conf', 'missing'],
       ]);
       expect(result.data.truncated).toBe(false);
+    });
+  });
+});
+
+describe('missing remote_path', () => {
+  test('fails instead of running in $HOME when the stored remote_path is gone', async () => {
+    const home = workDir();
+    fs.writeFileSync(path.join(home, 'needle.conf'), 'needle in home\n');
+    // The fake ssh runs the remote script with this HOME, so the old
+    // `cd ... && <script>` form would find the file after the cd failed.
+    useLocalShellWith('sh', `HOME='${home}' `);
+    const missing = path.join(tempDir, `missing-remote-path-${counter++}`);
+    seed('web', missing);
+
+    await withServer({}, async (client) => {
+      const grep = await callJson<ToolError>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+      });
+      expect(grep.isError).toBe(true);
+      expect((grep.data as { matches?: unknown }).matches).toBeUndefined();
+
+      const run = await callJson<{ ok: boolean; exitCode?: number; stdout?: string; stderr?: string }>(
+        client,
+        'run_command',
+        { alias: 'web', command: 'echo first\npwd' },
+      );
+      expect(run.isError).toBe(true);
+      expect(run.data.ok).toBe(false);
+      expect(run.data.exitCode).not.toBe(0);
+      expect(run.data.stderr ?? '').toContain('cd');
+      expect(run.data.stdout ?? '').not.toContain(home);
     });
   });
 });

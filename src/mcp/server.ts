@@ -1107,7 +1107,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Files',
           '- `list_remote_dir` lists one directory level (`maxEntries`, `all` for hidden entries) with type/size/mtime/mode and symlink targets; use it instead of `ls -l`.',
-          '- `read_remote_file` returns a numbered line range (`offset`/`limit`, or `tail`, byte-capped) plus `totalLines`, `hasMore`, and `nextOffset`; prefer it over `cat` for large files.',
+          '- `read_remote_file` returns a numbered line range (`offset`/`limit`, or `tail`, byte-capped) plus `totalLines`, `hasMore`, and `nextOffset`; prefer it over `cat` for large files. A line cut by `maxBytes` comes back with `partialLine: true`, no `nextOffset` (raise `maxBytes` to read it in full) instead of silently dropping the rest.',
           '- `replace_in_remote_file` replaces exact text (`edits` applies several in order), verifies counts, supports `dryRun`, and writes atomically. It refuses files over 2 MiB and returns `errorKind: "match_count"` or `"conflict"` instead of guessing.',
           '- `grep_remote` returns `file:line:text` matches, skips binaries, and excludes `.git`/`node_modules` by default (`exclude` overrides); `stat_remote` returns size/mode/mtime/type. Both avoid parsing `ls -l` in the model.',
           '- `copy_file` uses scp for uploads/downloads.',
