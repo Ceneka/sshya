@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
 import { enableEscapeExit } from './src/helpers/escExit';
+import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
 import { linkConfigured } from './src/link/configured';
 
 /**
@@ -26,6 +27,8 @@ const resolveMainEntry = (): string | undefined => {
   return undefined;
 };
 
+installPipeErrorHandlers();
+
 if (process.stdin.isTTY && process.stdout.isTTY) {
   enableEscapeExit();
 }
@@ -47,4 +50,11 @@ if (linkConfigured()) {
   await autoSyncForCli(false, { entryPath: resolveMainEntry() });
 }
 
-await connectConnectionPrompt(arg);
+try {
+  await connectConnectionPrompt(arg);
+} catch (error) {
+  if (isExitPromptError(error)) {
+    process.exit(130);
+  }
+  throw error;
+}

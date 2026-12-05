@@ -1,10 +1,10 @@
 import chalk from '../lib/color';
-import { getConnectionByAlias, LinkedConnectionError, updateConnection, type Connection } from '../database';
+import { getConnectionByAlias, updateConnection, type Connection } from '../database';
 import { enableEscapeExit } from '../helpers/escExit';
 import { selectAlias } from '../helpers/selectAlias';
-import { jsonEnabled, printJson } from '../output';
-import { loadConnectionSchema } from '../schema';
-import { testConnection } from './test';
+import { errorKindOf, jsonEnabled, printJson } from '../output';
+import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
+import { summarizeTestResult, testConnection, type TestResult } from './test';
 
 export interface UpdateOptions {
   user?: string;
@@ -42,32 +42,39 @@ const applyUpdates = async (
   const connectionSchema = await loadConnectionSchema();
   const parsed = connectionSchema.safeParse(merged);
   if (!parsed.success) {
-    throw new Error(parsed.error.issues.map(issue => issue.message).join(', '));
+    throw new InvalidConnectionInputError(parsed.error.issues.map(issue => issue.message).join(', '));
   }
 
   return {
     alias: parsed.data.alias,
     user: parsed.data.user,
     host: parsed.data.host,
-    port: parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
+    port: parsed.data.port !== undefined ? String(Number(parsed.data.port)) : undefined,
     key_path: parsed.data.key_path,
     remote_path: parsed.data.remote_path,
   };
 };
 
-const runPostUpdateTest = async (connection: Connection, json: boolean): Promise<boolean> => {
+const reportTestResult = (result: TestResult): void => {
+  if (result.ok) {
+    console.log(chalk.green('Connection successful!'));
+    return;
+  }
+  console.error(chalk.red('Connection failed.'));
+  if (result.stderr.trim()) {
+    console.error(chalk.grey(result.stderr.trim()));
+  }
+  if (result.hint) {
+    console.error(chalk.grey(`Hint: ${result.hint}`));
+  }
+};
+
+const runPostUpdateTest = async (connection: Connection, json: boolean): Promise<TestResult> => {
   const result = await testConnection(connection, { json });
   if (!json) {
-    if (result.ok) {
-      console.log(chalk.green('Connection successful!'));
-    } else {
-      console.error(chalk.red('Connection failed.'));
-      if (result.stderr.trim()) {
-        console.error(chalk.grey(result.stderr.trim()));
-      }
-    }
+    reportTestResult(result);
   }
-  return result.ok;
+  return result;
 };
 
 export async function updateConnectionPrompt(alias?: string, options: UpdateOptions = {}): Promise<void> {
@@ -162,7 +169,7 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
         },
       ]);
 
-      const updated = await saveUpdate(existing.alias, {
+      const saved = await saveUpdate(existing.alias, {
         user: answers.user as string | undefined,
         host: answers.host as string | undefined,
         port: answers.port as string | undefined,
@@ -171,7 +178,7 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
         newAlias: answers.alias as string | undefined,
       }, json);
 
-      if (!updated) {
+      if (!saved) {
         return;
       }
 
@@ -185,8 +192,8 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
       ]);
 
       if (test) {
-        const ok = await runPostUpdateTest(updated, json);
-        if (!ok) {
+        const result = await runPostUpdateTest(saved.connection, json);
+        if (!result.ok) {
           process.exitCode = 1;
         }
       }
@@ -196,24 +203,46 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
     return;
   }
 
-  const updated = await saveUpdate(existing.alias, options, json);
-  if (!updated) {
+  if (options.test) {
+    // Defer the success payload until the test finishes so JSON callers see the
+    // outcome even though the connection is already saved.
+    const saved = await saveUpdate(existing.alias, options, json, json);
+    if (!saved) {
+      return;
+    }
+
+    const result = await testConnection(saved.connection, { json });
+    if (json) {
+      printJson({
+        ok: result.ok,
+        saved: true,
+        renamed: saved.renamed,
+        connection: saved.connection,
+        test: summarizeTestResult(result),
+      });
+    } else {
+      reportTestResult(result);
+    }
+    if (!result.ok) {
+      process.exitCode = 1;
+    }
     return;
   }
 
-  if (options.test) {
-    const ok = await runPostUpdateTest(updated, json);
-    if (!ok) {
-      process.exitCode = 1;
-    }
-  }
+  await saveUpdate(existing.alias, options, json);
+}
+
+interface SavedUpdate {
+  connection: Connection;
+  renamed: boolean;
 }
 
 const saveUpdate = async (
   alias: string,
   options: UpdateOptions,
   json: boolean,
-): Promise<Connection | undefined> => {
+  deferJson = false,
+): Promise<SavedUpdate | undefined> => {
   try {
     const existing = getConnectionByAlias(alias);
     if (!existing) {
@@ -232,21 +261,24 @@ const saveUpdate = async (
     );
 
     const connection = getConnectionByAlias(next.alias)!;
+    const renamed = next.alias !== alias;
     if (json) {
-      printJson({ ok: true, connection });
+      if (!deferJson) {
+        printJson({ ok: true, connection });
+      }
     } else {
-      const renamed = next.alias !== alias;
       console.log(chalk.green(
         renamed
           ? `Connection updated successfully (renamed to "${next.alias}")`
           : 'Connection updated successfully',
       ));
     }
-    return connection;
+    return { connection, renamed };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const errorKind = errorKindOf(err);
     if (json) {
-      printJson({ ok: false, error: message, ...(err instanceof LinkedConnectionError ? { errorKind: err.errorKind } : {}) });
+      printJson({ ok: false, error: message, ...(errorKind ? { errorKind } : {}) });
     } else {
       console.error(chalk.red(message));
     }

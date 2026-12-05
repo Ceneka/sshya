@@ -4,6 +4,8 @@ import { recordConnectionUsage } from '../database';
 import { buildInteractiveSshArgs } from '../helpers/ssh';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 
+const resolveSshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh';
+
 export async function connectConnectionPrompt(alias?: string): Promise<void> {
     if (!alias) {
         alias = await selectAlias('Select a connection to connect');
@@ -26,7 +28,7 @@ export async function connectConnectionPrompt(alias?: string): Promise<void> {
 
     recordConnectionUsage(connection.alias);
 
-    const child = spawn('ssh', args, { stdio: 'inherit' });
+    const child = spawn(resolveSshBinary(), args, { stdio: 'inherit' });
     child.on('error', (error) => {
         console.error(chalk.red(`Failed to start ssh: ${error.message}`));
         process.exit(1);

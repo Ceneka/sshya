@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { Command, InvalidArgumentError } from 'commander';
 import pkg from './package.json' with { type: "json" };
 import { parseByteSize, type CaptureMode } from './src/helpers/capture';
+import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
 import type { HostKeyChecking } from './src/helpers/ssh';
 import { linkConfigured } from './src/link/configured';
-import { jsonEnabled } from './src/output';
+import { failCommand, jsonEnabled } from './src/output';
 
 const version = pkg?.version ?? '1.0.0';
 
@@ -88,11 +89,14 @@ const parseTimeoutSeconds = (value: string): string => {
 const resolveHostKeyChecking = async (options: {
   acceptNewHostKey?: boolean;
   strictHostKey?: boolean;
+  json?: boolean;
 }): Promise<HostKeyChecking | undefined> => {
   if (options.acceptNewHostKey && options.strictHostKey) {
-    const { default: chalk } = await import('./src/lib/color');
-    console.error(chalk.red('--accept-new-host-key and --strict-host-key are mutually exclusive.'));
-    process.exit(1);
+    failCommand(
+      '--accept-new-host-key and --strict-host-key are mutually exclusive.',
+      'invalid_input',
+      jsonEnabled(options.json),
+    );
   }
   if (options.acceptNewHostKey) {
     return 'accept-new';
@@ -298,7 +302,7 @@ program
 program
   .command('test [alias]')
   .description('Test an SSH connection by alias')
-  .option('--timeout <seconds>', 'Abort the test after this many seconds', '5')
+  .option('--timeout <seconds>', 'Abort the test after this many seconds', parseTimeoutSeconds, '5')
   .option('--no-reuse', 'Open a fresh connection instead of reusing the pooled one')
   .option('--accept-new-host-key', 'Trust an unknown host key on first contact (TOFU)')
   .option('--strict-host-key', 'Fail if the host key is not already known')
@@ -343,7 +347,7 @@ program
   .command('doctor')
   .description('Check the local SSH setup, stored keys, pool, and optionally probe every connection')
   .option('--probe', 'Run `true` on every stored connection')
-  .option('--timeout <seconds>', 'Probe timeout in seconds', '5')
+  .option('--timeout <seconds>', 'Probe timeout in seconds', parseTimeoutSeconds, '5')
   .option('--accept-new-host-key', 'Trust unknown host keys while probing (TOFU)')
   .option('--json', 'Machine-readable JSON output')
   .action(async (options: {
@@ -368,9 +372,8 @@ program
   .option('--json', 'Machine-readable JSON output')
   .action(async (file: string | undefined, options: { strategy?: string; json?: boolean }) => {
     if (!file) {
-      const { default: chalk } = await import('./src/lib/color');
-      console.error(chalk.red('File is required. Use - to read from stdin.'));
-      process.exit(1);
+      failCommand('File is required. Use - to read from stdin.', 'invalid_input', jsonEnabled(options.json));
+      return;
     }
     const { importConnectionsPrompt } = await import('./src/connection/import');
     return importConnectionsPrompt(file, {
@@ -513,9 +516,21 @@ async function runFromProcess() {
   // Clean Bun compile shim arguments (e.g., "bun run index.ts") when running the compiled binary
   const rawArgs = process.argv.slice(2);
   const userArgs = normalizeUserArgs(rawArgs);
+  // The MCP server owns stdout: leave EPIPE handling to the protocol/server
+  // instead of tearing the process down from a stream listener.
+  if (userArgs[0] !== 'mcp') {
+    installPipeErrorHandlers();
+  }
   // Reconstruct argv array expected by commander: [node, script, ...userArgs]
   const argvForCommander: string[] = [process.argv[0] ?? '', process.argv[1] ?? '', ...userArgs];
-  await program.parseAsync(argvForCommander);
+  try {
+    await program.parseAsync(argvForCommander);
+  } catch (error) {
+    if (isExitPromptError(error)) {
+      process.exit(130);
+    }
+    throw error;
+  }
 }
 
 /**

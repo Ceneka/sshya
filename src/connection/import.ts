@@ -2,7 +2,7 @@ import chalk from '../lib/color';
 import fs from 'fs';
 import { addConnection, getConnectionByAlias, updateConnection } from '../database';
 import { enableEscapeExit } from '../helpers/escExit';
-import { jsonEnabled, printJson } from '../output';
+import { errorMessage, jsonEnabled, printJson } from '../output';
 import { loadConnectionSchema, type ConnectionInput } from '../schema';
 
 export type ImportStrategy = 'ask' | 'skip' | 'overwrite' | 'error';
@@ -50,11 +50,27 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
         process.exit(1);
     }
 
-    const input = file === '-' ? fs.readFileSync(0, 'utf-8') : (fs.existsSync(file) ? fs.readFileSync(file, 'utf-8') : undefined);
+    let input: string | undefined;
+    try {
+        input = file === '-' ? fs.readFileSync(0, 'utf-8') : fs.readFileSync(file, 'utf-8');
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+            input = undefined;
+        } else {
+            const message = `Could not read ${file}: ${errorMessage(err)}`;
+            if (json) {
+                printJson({ ok: false, error: message, errorKind: 'io_error' });
+            } else {
+                console.error(chalk.red(message));
+            }
+            process.exit(1);
+        }
+    }
     if (input === undefined) {
         const message = `File not found: ${file}`;
         if (json) {
-            printJson({ ok: false, error: message });
+            printJson({ ok: false, error: message, errorKind: 'io_error' });
         } else {
             console.error(chalk.red(message));
         }

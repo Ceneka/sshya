@@ -7,7 +7,7 @@ import {
   getControlDir,
   isMultiplexingSupported,
 } from '../helpers/control';
-import { jsonEnabled, printJson } from '../output';
+import { failCommand, jsonEnabled, printJson } from '../output';
 
 export interface PoolEntry {
   alias: string;
@@ -291,9 +291,7 @@ export async function poolCommand(
 
     if (aliases.length === 0) {
       if (!options.all) {
-        console.error(chalk.red('Specify an alias, or pass --all.'));
-        process.exitCode = 1;
-        return;
+        failCommand('Specify an alias, or pass --all.', 'invalid_input', json);
       }
 
       if (json) {
@@ -320,7 +318,11 @@ export async function poolCommand(
     return;
   }
 
-  console.error(chalk.red(`Unknown pool action: ${action}`));
-  console.error(chalk.grey('Usage: sshya pool [list|close] [alias] [--all]'));
+  if (json) {
+    printJson({ ok: false, error: `Unknown pool action: ${action}`, errorKind: 'invalid_input' });
+  } else {
+    console.error(chalk.red(`Unknown pool action: ${action}`));
+    console.error(chalk.grey('Usage: sshya pool [list|close] [alias] [--all]'));
+  }
   process.exitCode = 1;
 }

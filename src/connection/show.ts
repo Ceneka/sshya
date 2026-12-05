@@ -68,6 +68,13 @@ export async function showConnectionPrompt(alias?: string, options: ShowOptions 
     ['Key', connection.key_path],
     ['Remote path', connection.remote_path],
     ['Last used', connection.lastUsed ? new Date(connection.lastUsed).toISOString() : undefined],
+    ...(connection.readonly ? [['Readonly', 'yes'] as [string, string]] : []),
+    ...(connection.link
+      ? [[
+          'Link',
+          `${connection.link.source}${connection.link.name ? ` (${connection.link.name})` : ''}`,
+        ] as [string, string]]
+      : []),
   ];
 
   const width = Math.max(...rows.map(([label]) => label.length));

@@ -28,6 +28,21 @@ export interface TestResult {
   hint?: string;
 }
 
+/** Compact test outcome embedded in add/update `--test` JSON payloads. */
+export const summarizeTestResult = (result: TestResult): {
+  ok: boolean;
+  exitCode?: number;
+  errorKind?: SshErrorKind;
+  hint?: string;
+  stderr?: string;
+} => ({
+  ok: result.ok,
+  ...(result.exitCode !== null ? { exitCode: result.exitCode } : {}),
+  ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+  ...(result.hint ? { hint: result.hint } : {}),
+  ...(result.stderr.trim() ? { stderr: result.stderr.trim() } : {}),
+});
+
 export const testConnection = async (
   connection: Connection,
   options: TestOptions = {},

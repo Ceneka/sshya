@@ -1,7 +1,7 @@
 import chalk from '../lib/color';
 import fs from 'fs';
 import { getConnections } from '../database';
-import { jsonEnabled, printJson } from '../output';
+import { errorMessage, jsonEnabled, printJson } from '../output';
 
 export interface ExportOptions {
     json?: boolean;
@@ -10,25 +10,36 @@ export interface ExportOptions {
 export const exportConnectionsPrompt = (file: string = 'sshm-export.json', options: ExportOptions = {}) => {
     const json = jsonEnabled(options.json);
     const connections = getConnections();
+    const payload = JSON.stringify(connections, null, 2);
+
+    if (file === '-') {
+        // Write only the JSON document to stdout so it can be piped. An empty
+        // store is still a valid export: `[]` with exit 0.
+        process.stdout.write(`${payload}\n`);
+        return;
+    }
 
     if (connections.length === 0) {
         if (json) {
-            printJson({ ok: false, error: 'No connections to export.' });
+            printJson({ ok: false, error: 'No connections to export.', errorKind: 'no_connections' });
         } else {
             console.error(chalk.yellow('No connections to export.'));
         }
         process.exit(1);
     }
 
-    const payload = JSON.stringify(connections, null, 2);
-
-    if (file === '-') {
-        // Write only the JSON document to stdout so it can be piped.
-        process.stdout.write(`${payload}\n`);
+    try {
+        fs.writeFileSync(file, payload);
+    } catch (err) {
+        const message = `Could not write ${file}: ${errorMessage(err)}`;
+        if (json) {
+            printJson({ ok: false, error: message, errorKind: 'io_error' });
+        } else {
+            console.error(chalk.red(message));
+        }
+        process.exitCode = 1;
         return;
     }
-
-    fs.writeFileSync(file, payload);
 
     if (json) {
         printJson({ ok: true, file, count: connections.length });
