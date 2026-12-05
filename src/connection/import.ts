@@ -1,11 +1,13 @@
 import chalk from '../lib/color';
 import fs from 'fs';
-import { addConnection, getConnectionByAlias, updateConnection } from '../database';
 import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
 import { errorMessage, jsonEnabled, printJson } from '../output';
 import { loadConnectionSchema, type ConnectionInput } from '../schema';
+import { applyImport, type ImportOutcome } from './importStore';
+import type { ImportStrategy } from './importStore';
+import { isStoreError } from '../storeError';
 
-export type ImportStrategy = 'ask' | 'skip' | 'overwrite' | 'error';
+export type { ImportStrategy } from './importStore';
 
 export interface ImportOptions {
     /**
@@ -24,6 +26,8 @@ interface ImportSummary {
     skipped: number;
     invalid: number;
     errors: string[];
+    errorKind?: string;
+    hint?: string;
 }
 
 export const importConnectionsPrompt = async (file: string, options: ImportOptions = {}) => {
@@ -128,87 +132,51 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
         valid.push(validation.data);
     }
 
-    // Fail before touching the store when the caller asked for strict handling.
-    if (strategy === 'error') {
-        const conflicts = valid.filter(conn => getConnectionByAlias(conn.alias));
-        if (conflicts.length > 0) {
-            summary.ok = false;
-            for (const conflict of conflicts) {
-                summary.errors.push(`Connection with alias "${conflict.alias}" already exists.`);
+    const printSummary = (): void => {
+        summary.ok = summary.invalid === 0 && summary.ok;
+        if (json) {
+            printJson(summary);
+        } else {
+            for (const message of summary.errors) {
+                console.error(chalk.yellow(message));
             }
-            if (json) {
-                printJson(summary);
-            } else {
-                for (const message of summary.errors) {
-                    console.error(chalk.red(message));
-                }
-            }
-            process.exit(1);
+            console.log(chalk.green('\nImport complete!'));
+            console.log(`- ${summary.imported} new connections added.`);
+            console.log(`- ${summary.updated} connections overwritten.`);
+            console.log(`- ${summary.skipped} connections skipped.`);
+            console.log(`- ${summary.invalid} invalid connections skipped.`);
         }
+        process.exitCode = summary.ok ? 0 : 1;
+    };
+
+    // Strict mode never writes if any entry is invalid: abort before the store
+    // is touched instead of importing the valid subset.
+    if (strategy === 'error' && summary.invalid > 0) {
+        summary.ok = false;
+        printSummary();
+        return;
     }
 
     if (!json) {
         console.log(`Found ${connectionsToImport.length} connections to import.`);
     }
 
+    let outcome: ImportOutcome;
     try {
-        for (const parsedConn of valid) {
-            const existingConn = getConnectionByAlias(parsedConn.alias);
-
-            if (existingConn?.link) {
-                summary.skipped++;
-                summary.errors.push(`Skipped "${parsedConn.alias}": it is managed by lazybackup.`);
-                continue;
-            }
-
-            if (existingConn) {
-                let action: 'Skip' | 'Overwrite' = 'Skip';
-
-                if (strategy === 'ask') {
-                    const { prompt } = await import('../lib/prompts');
-                    const answer = await prompt([
-                        {
-                            type: 'select',
-                            name: 'action',
-                            message: `Connection with alias "${parsedConn.alias}" already exists. What do you want to do?`,
-                            choices: ['Skip', 'Overwrite'],
-                        },
-                    ]);
-                    action = answer.action as 'Skip' | 'Overwrite';
-                } else if (strategy === 'overwrite') {
-                    action = 'Overwrite';
-                }
-
-                if (action === 'Skip') {
-                    summary.skipped++;
-                    continue;
-                }
-
-                updateConnection(
-                    parsedConn.alias,
-                    parsedConn.user,
-                    parsedConn.host,
-                    parsedConn.key_path ?? '',
-                    parsedConn.port ? String(parsedConn.port) : undefined,
-                    parsedConn.remote_path,
-                    undefined,
-                    parsedConn.readonly,
-                );
-                summary.updated++;
-                continue;
-            }
-
-            addConnection(
-                parsedConn.alias,
-                parsedConn.user,
-                parsedConn.host,
-                parsedConn.key_path,
-                parsedConn.port ? String(parsedConn.port) : undefined,
-                parsedConn.remote_path,
-                parsedConn.readonly,
-            );
-            summary.imported++;
-        }
+        outcome = await applyImport(valid, strategy, {
+            ask: async alias => {
+                const { prompt } = await import('../lib/prompts');
+                const answer = await prompt([
+                    {
+                        type: 'select',
+                        name: 'action',
+                        message: `Connection with alias "${alias}" already exists. What do you want to do?`,
+                        choices: ['Skip', 'Overwrite'],
+                    },
+                ]);
+                return answer.action as 'Skip' | 'Overwrite';
+            },
+        });
     } catch (err) {
         // Ctrl+C / Esc must exit 130 with a stderr notice, not become an
         // import summary error.
@@ -217,24 +185,20 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
         }
         summary.ok = false;
         summary.errors.push(err instanceof Error ? err.message : String(err));
-    }
-
-    if (summary.invalid > 0) {
-        summary.ok = false;
-    }
-
-    if (json) {
-        printJson(summary);
-    } else {
-        for (const message of summary.errors) {
-            console.error(chalk.yellow(message));
+        if (isStoreError(err)) {
+            summary.errorKind = err.errorKind;
+            if (err.hint) {
+                summary.hint = err.hint;
+            }
         }
-        console.log(chalk.green('\nImport complete!'));
-        console.log(`- ${summary.imported} new connections added.`);
-        console.log(`- ${summary.updated} connections overwritten.`);
-        console.log(`- ${summary.skipped} connections skipped.`);
-        console.log(`- ${summary.invalid} invalid connections skipped.`);
+        printSummary();
+        return;
     }
 
-    process.exitCode = summary.ok ? 0 : 1;
+    summary.imported = outcome.imported.length;
+    summary.updated = outcome.updated.length;
+    summary.skipped = outcome.skipped.length;
+    summary.ok = outcome.ok;
+    summary.errors.push(...outcome.errors);
+    printSummary();
 };

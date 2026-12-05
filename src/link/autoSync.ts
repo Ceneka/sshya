@@ -1,6 +1,6 @@
 import chalk from '../lib/color';
 import {
-  acquireSyncLock,
+  acquireSyncLockOwner,
   backgroundSyncEnabled,
   isSyncLockFresh,
   planCliAutoSync,
@@ -64,17 +64,22 @@ export const autoSyncForCli = async (json: boolean, options: AutoSyncForCliOptio
  * always released so a failed run cannot block the next one.
  */
 export const backgroundSyncCommand = async (): Promise<void> => {
-  if (!acquireSyncLock()) {
+  // Hold the link lock so `link revoke/unset/set/key` can wait for this child
+  // instead of racing it; syncLink then runs without trying to lock again.
+  const owner = acquireSyncLockOwner();
+  if (!owner) {
     return;
   }
   try {
     const { autoSync } = await import('./sync');
-    // The parent recorded `lastAttemptAt` right before spawning this child;
-    // that marker is for other commands, not for the child itself.
-    await autoSync({ ignoreRecentAttempt: true });
+    // `locked`: the child already owns `link-sync.lock`, so syncLink does not
+    // lock again. `ignoreRecentAttempt`: the parent recorded `lastAttemptAt`
+    // right before spawning this child; that marker is for other commands, not
+    // for the child itself.
+    await autoSync({ locked: true, ignoreRecentAttempt: true });
   } catch {
     // autoSync already swallows errors; never print from the background child.
   } finally {
-    releaseSyncLock({ pid: process.pid });
+    releaseSyncLock({ pid: owner.pid, nonce: owner.nonce });
   }
 };

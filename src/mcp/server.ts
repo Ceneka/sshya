@@ -22,11 +22,13 @@ import {
   resolveMcpHostKeyChecking,
 } from '../helpers/ssh';
 import { DEFAULT_COPY_TIMEOUT_MS, executeCopy } from '../connection/copy';
+import { applyImport } from '../connection/importStore';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { testConnection } from '../connection/test';
-import { loadConnectionSchema } from '../schema';
+import { loadConnectionSchema, type ConnectionInput } from '../schema';
 import { readLinkState } from '../link/config';
 import { autoSync as runAutoSync } from '../link/sync';
+import { isStoreError } from '../storeError';
 
 // One refresh at a time: list_connections and the timer share the in-flight sync.
 let autoSyncInFlight: Promise<unknown> | undefined;
@@ -61,7 +63,26 @@ const failResult = (message: string, errorKind: string): ToolResult =>
 const storeFailure = (err: unknown): ToolResult =>
   err instanceof LinkedConnectionError
     ? ok({ ok: false, errorKind: err.errorKind, error: err.message, hint: 'Edit it in the lazybackup web UI; only keyPath, remotePath, and readonly are local.' }, true)
-    : failResult(err instanceof Error ? err.message : String(err), 'store_error');
+    : isStoreError(err)
+      ? ok({ ok: false, errorKind: err.errorKind, error: err.message, ...(err.hint ? { hint: err.hint } : {}) }, true)
+      : failResult(err instanceof Error ? err.message : String(err), 'store_error');
+
+/**
+ * Turn any store error thrown by a tool handler into a structured failResult.
+ * The SDK would otherwise wrap it as a plain text tool error, which agents
+ * cannot branch on. Mirrors `instrumentToolCalls()` in feedback.ts.
+ */
+const guardToolStoreErrors = (server: McpServer): void => {
+  const register = server.registerTool.bind(server) as (name: string, config: unknown, handler: (...args: unknown[]) => unknown) => unknown;
+  (server as unknown as { registerTool: typeof register }).registerTool = (name, config, handler) =>
+    register(name, config, async (...args: unknown[]) => {
+      try {
+        return await handler(...args);
+      } catch (err) {
+        return storeFailure(err);
+      }
+    });
+};
 
 const aliasDenial = (policy: McpPolicy, alias: string): ToolResult =>
   failResult(
@@ -923,11 +944,9 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         }),
       },
       async ({ connections, overwrite }) => {
-        const imported: string[] = [];
-        const updated: string[] = [];
-        const skipped: string[] = [];
         const refused: Array<{ alias: string; error: string; errorKind: 'alias_not_allowed' }> = [];
         const invalid: Array<{ connection: unknown; error: string; errorKind?: string }> = [];
+        const accepted: ConnectionInput[] = [];
 
         const connectionSchema = await loadConnectionSchema();
         for (const candidate of connections) {
@@ -957,12 +976,9 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             continue;
           }
 
+          // `readonly` is sticky: the file may set it, but MCP may never clear
+          // it (an omitted field keeps the stored value in applyImport's merge).
           const existing = getConnectionByAlias(parsed.data.alias);
-          const existed = Boolean(existing);
-          if (existed && overwrite !== true) {
-            skipped.push(parsed.data.alias);
-            continue;
-          }
           if (existing?.readonly === true && parsed.data.readonly === false) {
             invalid.push({
               connection: candidate,
@@ -972,40 +988,34 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             continue;
           }
 
-          try {
-            upsertConnection({
-              alias: parsed.data.alias,
-              user: parsed.data.user,
-              host: parsed.data.host,
-              port: parsed.data.port !== undefined ? String(parsed.data.port) : undefined,
-              key_path: parsed.data.key_path,
-              remote_path: parsed.data.remote_path,
-              readonly: parsed.data.readonly,
-            }, existed);
-            (existed ? updated : imported).push(parsed.data.alias);
-          } catch (err) {
-            invalid.push({
-              connection: candidate,
-              error: err instanceof Error ? err.message : String(err),
-              errorKind: err instanceof LinkedConnectionError ? err.errorKind : 'store_error',
-            });
-          }
+          accepted.push(parsed.data);
         }
 
-        if (imported.length > 0 || updated.length > 0) {
+        // One store write for the whole batch; `error` is all-or-nothing.
+        let outcome;
+        try {
+          outcome = await applyImport(accepted, overwrite === true ? 'overwrite' : 'skip');
+        } catch (err) {
+          return storeFailure(err);
+        }
+        for (const issue of outcome.issues) {
+          invalid.push({ connection: { alias: issue.alias }, error: issue.message, errorKind: issue.errorKind });
+        }
+
+        if (outcome.imported.length > 0 || outcome.updated.length > 0) {
           notifyConnectionsChanged(server);
         }
         const result = {
-          ok: invalid.length === 0,
-          imported,
-          updated,
-          skipped,
+          ok: invalid.length === 0 && outcome.ok,
+          imported: outcome.imported,
+          updated: outcome.updated,
+          skipped: outcome.skipped,
           invalid,
           ...(refused.length > 0
             ? { refused, errorKind: 'alias_not_allowed' as const }
             : {}),
         };
-        return ok(result, invalid.length > 0);
+        return ok(result, invalid.length > 0 || !outcome.ok);
       },
     );
   }
@@ -1160,16 +1170,26 @@ export const createMcpServer = async (options: McpServerOptions = {}): Promise<M
   if (policy.feedback) {
     const log = new CallLog();
     instrumentToolCalls(server, log);
+    guardToolStoreErrors(server);
     await registerTools(server, policy);
     await registerReportTool(server, policy, log);
   } else {
+    guardToolStoreErrors(server);
     await registerTools(server, policy);
   }
   return server;
 };
 
 export async function runMcpServer(options: McpServerOptions = {}): Promise<void> {
-  initDB();
+  try {
+    initDB();
+  } catch (err) {
+    // A corrupt store must not keep the server from starting: every tool then
+    // returns a structured store_invalid failure with the fix.
+    if (!isStoreError(err)) {
+      throw err;
+    }
+  }
   const server = await createMcpServer(options);
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const transport = new StdioServerTransport();

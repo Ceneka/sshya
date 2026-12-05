@@ -13,7 +13,9 @@ import {
   updateConnection,
   type Connection,
 } from '../database';
-import { loadLinkConfig, readLinkState, resolveLocalKeyPath, saveLinkConfig } from './config';
+import { loadLinkConfig, readLinkState, readStoredLinkConfig, resolveLocalKeyPath, saveLinkConfig, deleteLinkConfig } from './config';
+import { linkRevokeCommand, linkUnsetCommand } from './commands';
+import { acquireSyncLockOwner, releaseSyncLock } from './background';
 import { fetchLazybackupSnapshot, LinkFetchError, type FetchLike, type LazybackupServer } from './lazybackup';
 import { aliasFromName, autoSync, planSync, syncLink } from './sync';
 import { ensureDeviceKey, getDeviceKeyPath, publicKeyFingerprint, readDeviceKey } from './deviceKey';
@@ -507,6 +509,140 @@ describe('syncLink authorization budget', () => {
     expect(report.warnings[0]?.message).toContain("Could not create this machine's sshya key");
     expect(readLinkState().authorizeFailures).toBeUndefined();
     expect(getConnectionByAlias('vault-one')?.key_path).toBeUndefined();
+  });
+
+  test('a local mutation during the network window is preserved', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    addConnection('mine', 'u', 'h');
+
+    let releaseFetch: () => void = () => {};
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve; });
+    let markStarted: () => void = () => {};
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+
+    const fetchImpl: FetchLike = async url => {
+      if (url.endsWith('/api/servers')) {
+        markStarted();
+        await gate;
+        return jsonResponse([server({ authType: 'password', systemKeyPath: null })]);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const running = syncLink({ fetchImpl, authorize: 'off' });
+    await started;
+
+    // While the fetch is in flight, the user removes one connection and adds
+    // another. The write phase re-reads and re-plans, so neither is lost.
+    removeConnection('mine');
+    addConnection('added-during-sync', 'u', 'h2');
+    releaseFetch();
+
+    const report = await running;
+    expect(report.added).toEqual(['web-prod']);
+    expect(getConnections().map(connection => connection.alias).sort()).toEqual(['added-during-sync', 'web-prod']);
+  });
+
+  test('a link removed during the sync writes nothing', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    addConnection('mine', 'u', 'h');
+
+    let releaseFetch: () => void = () => {};
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve; });
+    let markStarted: () => void = () => {};
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+
+    const fetchImpl: FetchLike = async url => {
+      if (url.endsWith('/api/servers')) {
+        markStarted();
+        await gate;
+        return jsonResponse([server({ authType: 'password', systemKeyPath: null })]);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const running = syncLink({ fetchImpl, authorize: 'off', lock: false });
+    await started;
+    deleteLinkConfig();
+    releaseFetch();
+
+    await expect(running).rejects.toBeInstanceOf(LinkFetchError);
+    expect(getConnections().map(connection => connection.alias)).toEqual(['mine']);
+    expect(fs.existsSync(path.join(tempDir, 'link.json'))).toBe(false);
+    expect(fs.existsSync(path.join(tempDir, 'link-state.json'))).toBe(false);
+  });
+
+  test('link revoke waits for the link lock before changing config or calling lazybackup', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const key = ensureDeviceKey();
+    replaceConnections([{
+      id: 1,
+      alias: 'web-one',
+      user: 'root',
+      host: '10.0.0.1',
+      key_path: key.path,
+      link: { source: 'lazybackup', id: 'srv1', deviceKey: key.fingerprint },
+    }]);
+
+    const calls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return jsonResponse({ ok: true, status: 'removed' });
+    }) as typeof fetch;
+
+    const originalStdout = process.stdout.write;
+    process.stdout.write = (() => true) as typeof process.stdout.write;
+    const owner = acquireSyncLockOwner();
+    let finished = false;
+    const running = linkRevokeCommand({ json: true }).then(() => { finished = true; });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(finished).toBe(false);
+      expect(readStoredLinkConfig()?.authorizeKeys).not.toBe(false);
+      expect(calls).toEqual([]);
+
+      releaseSyncLock({ pid: owner!.pid, nonce: owner!.nonce });
+      await running;
+    } finally {
+      process.stdout.write = originalStdout;
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(readStoredLinkConfig()?.authorizeKeys).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(getConnectionByAlias('web-one')?.link?.deviceKey).toBeUndefined();
+  });
+
+  test('link unset waits for a running sync lock before purging', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    replaceConnections([{
+      id: 1,
+      alias: 'web-prod',
+      user: 'root',
+      host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 'srv1' },
+    }]);
+
+    const owner = acquireSyncLockOwner();
+    expect(owner).toBeDefined();
+
+    const originalStdout = process.stdout.write;
+    process.stdout.write = (() => true) as typeof process.stdout.write;
+    let finished = false;
+    const running = linkUnsetCommand({ purge: true, json: true }).then(() => { finished = true; });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(finished).toBe(false);
+      expect(getConnections().some(connection => connection.link)).toBe(true);
+      releaseSyncLock({ pid: owner!.pid, nonce: owner!.nonce });
+      await running;
+    } finally {
+      process.stdout.write = originalStdout;
+    }
+
+    expect(getConnections()).toEqual([]);
+    expect(fs.existsSync(path.join(tempDir, 'link.json'))).toBe(false);
   });
 });
 

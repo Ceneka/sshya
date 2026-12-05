@@ -4,6 +4,7 @@ import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
 import { selectAlias } from '../helpers/selectAlias';
 import { errorKindOf, jsonEnabled, printJson } from '../output';
 import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
+import { isStoreError } from '../storeError';
 import { summarizeTestResult, testConnection, type TestResult } from './test';
 
 export interface UpdateOptions {
@@ -282,9 +283,17 @@ const saveUpdate = async (
     const message = err instanceof Error ? err.message : String(err);
     const errorKind = errorKindOf(err);
     if (json) {
-      printJson({ ok: false, error: message, ...(errorKind ? { errorKind } : {}) });
+      printJson({
+        ok: false,
+        error: message,
+        ...(errorKind ? { errorKind } : {}),
+        ...(isStoreError(err) && err.hint ? { hint: err.hint } : {}),
+      });
     } else {
       console.error(chalk.red(message));
+      if (isStoreError(err) && err.hint) {
+        console.error(chalk.grey(err.hint));
+      }
     }
     process.exitCode = 1;
     return undefined;

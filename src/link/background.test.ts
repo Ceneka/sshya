@@ -7,6 +7,8 @@ import {
   BACKGROUND_SYNC_COMMAND,
   SYNC_LOCK_STALE_MS,
   acquireSyncLock,
+  acquireSyncLockOwner,
+  acquireSyncLockWait,
   backgroundSyncEnabled,
   getSyncLockPath,
   isSyncLockFresh,
@@ -214,15 +216,40 @@ describe('sync lock', () => {
     releaseSyncLock({ pid: process.pid });
   });
 
-  test('a fresh lock is left alone, and release only removes our own', () => {
+  test('a fresh lock owned by a live process is left alone, and release only removes our own', () => {
     const lock = getSyncLockPath();
     const now = Date.now();
-    fs.writeFileSync(lock, JSON.stringify({ pid: 999999, at: now }));
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: now, nonce: 'someone-else' }));
     expect(isSyncLockFresh({ now })).toBe(true);
     expect(acquireSyncLock({ now })).toBe(false);
 
-    releaseSyncLock({ pid: process.pid });
+    releaseSyncLock({ pid: process.pid, nonce: 'not-mine' });
     expect(fs.existsSync(lock)).toBe(true);
     fs.rmSync(lock, { force: true });
+  });
+
+  test('a lock owned by a dead process is stale even inside the freshness window', () => {
+    const lock = getSyncLockPath();
+    const now = Date.now();
+    fs.writeFileSync(lock, JSON.stringify({ pid: 2_147_483_647, at: now, nonce: 'dead' }));
+
+    expect(isSyncLockFresh({ now })).toBe(false);
+    expect(acquireSyncLock({ now })).toBe(true);
+    releaseSyncLock({ pid: process.pid });
+    expect(fs.existsSync(lock)).toBe(false);
+  });
+
+  test('acquireSyncLockWait waits for a running sync instead of failing', async () => {
+    const owner = acquireSyncLockOwner();
+    expect(owner).toBeDefined();
+
+    const started = Date.now();
+    const waiting = acquireSyncLockWait({ timeoutMs: 2_000 });
+    setTimeout(() => releaseSyncLock({ pid: owner!.pid, nonce: owner!.nonce }), 150);
+    const next = await waiting;
+
+    expect(next).toBeDefined();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(100);
+    releaseSyncLock({ pid: next!.pid, nonce: next!.nonce });
   });
 });
