@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { connectConnectionPrompt } from './src/connection/connect';
 import { initDB } from './src/database';
 import { enableEscapeExit } from './src/helpers/escExit';
+import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
 import { autoSyncForCli } from './src/link/commands';
 
 /**
@@ -27,6 +28,8 @@ const resolveMainEntry = (): string | undefined => {
   return undefined;
 };
 
+installPipeErrorHandlers();
+
 if (process.stdin.isTTY && process.stdout.isTTY) {
   enableEscapeExit();
 }
@@ -45,4 +48,11 @@ if (arg === '-h' || arg === '--help') {
 initDB();
 await autoSyncForCli(false, { entryPath: resolveMainEntry() });
 
-await connectConnectionPrompt(arg);
+try {
+  await connectConnectionPrompt(arg);
+} catch (error) {
+  if (isExitPromptError(error)) {
+    process.exit(130);
+  }
+  throw error;
+}
