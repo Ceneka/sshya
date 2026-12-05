@@ -14,7 +14,6 @@ import {
   type Connection,
 } from '../database';
 import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand, quoteRemotePath } from '../helpers/ssh';
-import { findAliasSuggestions } from '../helpers/selectAlias';
 import { executeCopy } from '../connection/copy';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { testConnection } from '../connection/test';
@@ -32,6 +31,7 @@ const autoSync = (): Promise<unknown> => {
 };
 import { CallLog, FEEDBACK_NOTE, instrumentToolCalls, registerReportTool } from './feedback';
 import { registerFileTools, buildAtomicWriteCommand, parseAtomicWriteError } from './fileTools';
+import { aliasNotFound, aliasSuggestions } from './aliasErrors';
 import { resolveMcpPolicy, type McpPolicy, type McpPolicyOptions } from './policy';
 
 type ToolResult = {
@@ -77,22 +77,6 @@ const READ_ONLY_NOTE = [
 /** Agent defaults: one call must not cost more context than the whole tool list. */
 const MCP_DEFAULT_STDOUT_BYTES = 8 * 1024;
 const MCP_DEFAULT_STDERR_BYTES = 4 * 1024;
-
-/** Fuzzy candidates are hints only: never execute against a suggestion. */
-const aliasSuggestions = async (policy: McpPolicy, alias: string): Promise<string[]> =>
-  (await findAliasSuggestions(alias, 25))
-    .filter(candidate => policy.isAliasAllowed(candidate))
-    .slice(0, 3);
-
-const aliasNotFound = async (policy: McpPolicy, alias: string): Promise<ToolResult> => {
-  const suggestions = await aliasSuggestions(policy, alias);
-  return ok({
-    ok: false,
-    errorKind: 'alias_not_found',
-    error: `Alias not found: ${alias}`,
-    ...(suggestions.length > 0 ? { suggestions } : {}),
-  }, true);
-};
 
 /** Fields accepted by the compact run/test/copy serializer. */
 type RunLike = {
@@ -942,8 +926,8 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Tools',
           policy.readOnly
-            ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
-            : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_remote_file, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
+            ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
+            : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
           '',
           '## Mental model',
           '- Each `run_command` is an independent, non-interactive shell. There is no live shell between calls: `cd` and exports do not persist.',
@@ -962,15 +946,16 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- To see more, narrow the command first: `grep`, `sed -n "200,240p"`, or `| tail -n 100`. `truncate` only chooses which part survives; it does not add `tail -n`. Raise `maxOutputBytes` when the extra output is genuinely needed.',
           '',
           '## Failure handling',
-          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, plus `alias_not_found`, `invalid_arguments`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
+          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, plus `alias_not_found`, `invalid_arguments`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
           '- An unknown alias returns `errorKind: "alias_not_found"` with up to three `suggestions`; fix the alias and retry, never execute against a suggestion automatically.',
           '- Read `hint` before retrying. Common fixes: `acceptNewHostKey: true` for first contact, a corrected `keyPath`, a different port, or `tty: true` when sudo needs a terminal. Prefer passwordless `sudo -n` for agents.',
           '- `test_connection` is a cheap `true` probe. `run_on_many` checks a fleet in one call.',
           '',
           '## Files',
-          '- `read_remote_file` returns a numbered line range (`offset`/`limit`, byte-capped) plus `totalLines`; prefer it over `cat` for large files.',
-          '- `replace_in_remote_file` replaces an exact string, verifies `expectedCount`, and writes atomically. It refuses files over 2 MiB and returns `errorKind: "match_count"` or `"conflict"` instead of guessing.',
-          '- `grep_remote` returns `file:line:text` matches; `stat_remote` returns size/mode/mtime/type. Both avoid parsing `ls -l` in the model.',
+          '- `list_remote_dir` lists one directory level (`maxEntries`, `all` for hidden entries) with type/size/mtime/mode and symlink targets; use it instead of `ls -l`.',
+          '- `read_remote_file` returns a numbered line range (`offset`/`limit`, or `tail`, byte-capped) plus `totalLines`, `hasMore`, and `nextOffset`; prefer it over `cat` for large files.',
+          '- `replace_in_remote_file` replaces exact text (`edits` applies several in order), verifies counts, supports `dryRun`, and writes atomically. It refuses files over 2 MiB and returns `errorKind: "match_count"` or `"conflict"` instead of guessing.',
+          '- `grep_remote` returns `file:line:text` matches, skips binaries, and excludes `.git`/`node_modules` by default (`exclude` overrides); `stat_remote` returns size/mode/mtime/type. Both avoid parsing `ls -l` in the model.',
           '- `copy_file` uses scp for uploads/downloads.',
           '- `write_remote_file` pipes bytes through SSH; pass `atomic: true` to write a temp file and rename it into place.',
           '- A connection with `readonly: true` refuses replace_in_remote_file, write_remote_file, and copy_file uploads. The flag does not restrict run_command.',

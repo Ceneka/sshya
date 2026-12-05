@@ -133,6 +133,8 @@ interface ReadFilePayload {
   endLine: number;
   totalLines: number;
   truncated: boolean;
+  hasMore?: boolean;
+  nextOffset?: number;
   hint?: string;
   error?: string;
   errorKind?: string;
@@ -165,6 +167,15 @@ interface GrepPayload {
 interface StatPayload {
   ok: boolean;
   entries: Array<{ path: string; type: string; size?: number; mtime?: number; mode?: string }>;
+  truncated: boolean;
+  error?: string;
+  errorKind?: string;
+}
+
+interface ListDirPayload {
+  ok: boolean;
+  path: string;
+  entries: Array<{ name: string; type: string; size?: number; mtime?: number; mode?: string; target?: string }>;
   truncated: boolean;
   error?: string;
   errorKind?: string;
@@ -906,6 +917,7 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
           'run_command',
           'run_on_many',
           'read_remote_file',
+          'list_remote_dir',
           'replace_in_remote_file',
           'grep_remote',
           'stat_remote',
@@ -1185,6 +1197,7 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
         for (const present of [
           'list_connections', 'get_connection', 'test_connection',
           'run_command', 'run_on_many', 'copy_file', 'print_ssh_command',
+          'read_remote_file', 'list_remote_dir', 'grep_remote', 'stat_remote',
         ]) {
           expect(tools).toContain(present);
         }
@@ -1840,6 +1853,99 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
       expectCompact(result.text, result.data as unknown as Record<string, unknown>, 'stat');
     }, 60_000);
 
+    test('list_remote_dir lists one level with metadata and respects maxEntries', async () => {
+      const dir = subdir('list');
+      const conf = fileIn(dir, 'app.conf');
+      fs.writeFileSync(conf.abs, 'server {\n}\n');
+      fs.chmodSync(conf.abs, 0o640);
+      fs.mkdirSync(path.join(dir.abs, 'nested'));
+      fs.symlinkSync('app.conf', path.join(dir.abs, 'link.conf'));
+      fs.writeFileSync(path.join(dir.abs, '.env'), 'SECRET=1\n');
+
+      const listed = await callToolJson<ListDirPayload>(session.client, 'list_remote_dir', {
+        alias: 'alpha',
+        path: dir.rel,
+      });
+      expect(listed.isError).toBe(false);
+      expect(listed.data).toMatchObject({ ok: true, path: dir.rel, truncated: false });
+      const byName = new Map(listed.data.entries.map(entry => [entry.name, entry]));
+      expect([...byName.keys()].sort()).toEqual(['.env', 'app.conf', 'link.conf', 'nested']);
+      expect(byName.get('app.conf')).toMatchObject({ type: 'file', size: 11, mode: '640' });
+      expect(byName.get('app.conf')?.mtime).toBeGreaterThan(0);
+      expect(byName.get('nested')).toMatchObject({ type: 'dir' });
+      expect(byName.get('link.conf')).toMatchObject({ type: 'symlink', target: 'app.conf' });
+      expectCompact(listed.text, listed.data as unknown as Record<string, unknown>, 'list dir');
+
+      const capped = await callToolJson<ListDirPayload>(session.client, 'list_remote_dir', {
+        alias: 'alpha',
+        path: dir.rel,
+        maxEntries: 2,
+      });
+      expect(capped.data.entries).toHaveLength(2);
+      expect(capped.data.truncated).toBe(true);
+
+      const missing = await callToolJson<ListDirPayload>(session.client, 'list_remote_dir', {
+        alias: 'alpha',
+        path: fileIn(dir, 'nope').rel,
+      });
+      expect(missing.isError).toBe(true);
+      expect(missing.data.errorKind).toBe('not_found');
+    }, 60_000);
+
+    test('read tail and ordered edits with dryRun', async () => {
+      const dir = subdir('edits');
+      const target = fileIn(dir, 'multi.conf');
+      fs.writeFileSync(target.abs, 'alpha=one\nbeta=one\ngamma=one\n');
+
+      const tail = await callToolJson<ReadFilePayload>(session.client, 'read_remote_file', {
+        alias: 'alpha',
+        path: target.rel,
+        tail: 2,
+      });
+      expect(tail.isError).toBe(false);
+      expect(tail.data).toMatchObject({ startLine: 2, endLine: 3, totalLines: 3, hasMore: false });
+      expect(tail.data.content).toBe('   2\tbeta=one\n   3\tgamma=one\n');
+
+      const edits = [
+        { oldText: 'one', newText: 'two', expectedCount: 3 },
+        { oldText: 'beta=two', newText: 'beta=three' },
+      ];
+      const preview = await callToolJson<ReplaceFilePayload & { dryRun?: boolean }>(
+        session.client,
+        'replace_in_remote_file',
+        { alias: 'alpha', path: target.rel, edits, dryRun: true },
+      );
+      expect(preview.isError).toBe(false);
+      expect(preview.data).toMatchObject({ ok: true, replacements: 4, dryRun: true });
+      expect(preview.data.diff).toContain('+beta=three');
+      expect(fs.readFileSync(target.abs, 'utf8')).toBe('alpha=one\nbeta=one\ngamma=one\n');
+
+      const applied = await callToolJson<ReplaceFilePayload>(session.client, 'replace_in_remote_file', {
+        alias: 'alpha',
+        path: target.rel,
+        edits,
+      });
+      expect(applied.isError).toBe(false);
+      expect(applied.data.replacements).toBe(4);
+      expect(fs.readFileSync(target.abs, 'utf8')).toBe('alpha=two\nbeta=three\ngamma=two\n');
+
+      const mismatch = await callToolJson<ReplaceFilePayload & { editIndex?: number }>(
+        session.client,
+        'replace_in_remote_file',
+        {
+          alias: 'alpha',
+          path: target.rel,
+          edits: [
+            { oldText: 'alpha=two', newText: 'alpha=3' },
+            { oldText: 'missing', newText: 'x', expectedCount: 2 },
+          ],
+        },
+      );
+      expect(mismatch.isError).toBe(true);
+      expect(mismatch.data).toMatchObject({ errorKind: 'match_count', editIndex: 1 });
+      expect(fs.readFileSync(target.abs, 'utf8')).toBe('alpha=two\nbeta=three\ngamma=two\n');
+    }, 60_000);
+
     test('read-only mode keeps read/grep/stat and drops replace', async () => {
       const dir = subdir('read-only');
       const target = fileIn(dir, 'ro.conf');
@@ -1848,7 +1954,7 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
       const readonly = await openMcp(mcpIsolation, ['--read-only']);
       try {
         const tools = (await readonly.client.listTools()).tools.map(tool => tool.name);
-        for (const present of ['read_remote_file', 'grep_remote', 'stat_remote']) {
+        for (const present of ['read_remote_file', 'list_remote_dir', 'grep_remote', 'stat_remote']) {
           expect(tools).toContain(present);
         }
         expect(tools).not.toContain('replace_in_remote_file');
@@ -1869,6 +1975,11 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
           alias: 'alpha', paths: [target.rel],
         });
         expect(stat.data.entries[0]).toMatchObject({ path: target.rel, type: 'file' });
+
+        const listed = await callToolJson<ListDirPayload>(readonly.client, 'list_remote_dir', {
+          alias: 'alpha', path: dir.rel,
+        });
+        expect(listed.data.entries.map(entry => entry.name)).toEqual(['ro.conf']);
 
         expect(fs.readFileSync(target.abs, 'utf8')).toBe('one\n');
         expect(readonly.stderr()).toBe('');
