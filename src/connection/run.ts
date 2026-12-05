@@ -32,6 +32,12 @@ export interface RunOptions {
   stderrMaxOutputBytes?: number;
   /** Keep the start, the end, or both ends of a truncated stream (default head). */
   outputMode?: CaptureMode;
+  /**
+   * Keep the exact stdout bytes on the result (`stdoutBuffer`). MCP file tools
+   * need byte-exact reads to reject non-UTF-8 content; ordinary CLI/MCP callers
+   * do not pay for this buffer.
+   */
+  captureStdoutBytes?: boolean;
   /** Bytes to send to the remote command's stdin. */
   stdin?: string | Buffer;
   /** Stream this readable into the remote command's stdin (CLI pipe mode). */
@@ -52,6 +58,11 @@ export interface RunResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  /**
+   * Exact stdout bytes, only present when `captureStdoutBytes` was requested.
+   * It is never part of the compact MCP/CLI payloads.
+   */
+  stdoutBuffer?: Buffer;
   stdoutBytes: number;
   stderrBytes: number;
   stdoutLines: number;
@@ -139,6 +150,9 @@ export const executeSshCommand = (
   const stdoutCapture = mode === 'capture'
     ? new ByteCapture({ maxBytes: maxOutputBytes, mode: outputMode })
     : undefined;
+  const stdoutChunks: Buffer[] = [];
+  let stdoutBuffered = 0;
+  const keepStdoutBytes = options.captureStdoutBytes === true && mode === 'capture';
   const stderrCapture = new ByteCapture({
     maxBytes: stderrMaxOutputBytes,
     mode: outputMode,
@@ -189,6 +203,12 @@ export const executeSshCommand = (
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
       stdoutCapture?.write(chunk);
+      if (keepStdoutBytes && stdoutBuffered < maxOutputBytes) {
+        const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+        const take = Math.min(buffer.length, maxOutputBytes - stdoutBuffered);
+        stdoutChunks.push(take === buffer.length ? buffer : buffer.subarray(0, take));
+        stdoutBuffered += take;
+      }
     });
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -293,6 +313,7 @@ export const executeSshCommand = (
         signal,
         stdout,
         stderr,
+        ...(keepStdoutBytes ? { stdoutBuffer: Buffer.concat(stdoutChunks) } : {}),
         stdoutBytes: stdoutCapture?.totalBytes ?? 0,
         stderrBytes: stderrCapture.totalBytes,
         stdoutLines: stdoutCapture?.lineCount ?? 0,
