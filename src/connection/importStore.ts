@@ -1,4 +1,10 @@
-import { readConnectionsUncached, replaceConnections, withStoreLock, type Connection } from '../database';
+import {
+  readConnectionsUncached,
+  replaceConnections,
+  withStoreLock,
+  withStoreLockAsync,
+  type Connection,
+} from '../database';
 import type { ConnectionInput } from '../schema';
 
 /**
@@ -61,7 +67,11 @@ const mergeInto = (existing: Connection, incoming: ConnectionInput): Connection 
 export const applyImport = async (
   entries: ConnectionInput[],
   strategy: ImportStrategy,
-  options: { ask?: (alias: string) => Promise<'Skip' | 'Overwrite'> } = {},
+  options: {
+    ask?: (alias: string) => Promise<'Skip' | 'Overwrite'>;
+    /** MCP: wait for the store lock without blocking the server event loop. */
+    asyncLock?: boolean;
+  } = {},
 ): Promise<ImportOutcome> => {
   const outcome: ImportOutcome = { ok: true, imported: [], updated: [], skipped: [], errors: [], issues: [] };
 
@@ -96,7 +106,7 @@ export const applyImport = async (
     }
   }
 
-  return withStoreLock(() => {
+  const apply = (): ImportOutcome => {
     const current = readConnectionsUncached();
     const next = current.slice();
     const indexByAlias = new Map(current.map((connection, index) => [connection.alias, index]));
@@ -158,11 +168,16 @@ export const applyImport = async (
     // before anything reaches disk. Other strategies still import the entries
     // that are unambiguous (duplicates were already reduced to their first one).
     if (strategy === 'error' && !outcome.ok) {
+      // Nothing was written: do not report aliases as imported/updated.
+      outcome.imported.length = 0;
+      outcome.updated.length = 0;
       return outcome;
     }
     if (changed) {
       replaceConnections(next);
     }
     return outcome;
-  });
+  };
+
+  return options.asyncLock ? withStoreLockAsync(apply) : withStoreLock(apply);
 };

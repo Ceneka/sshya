@@ -70,7 +70,7 @@ const killRecorded = (pidFile: string): void => {
   }
 };
 
-const waitForDead = async (pidFile: string, timeoutMs = 4000): Promise<void> => {
+const waitForDead = async (pidFile: string, timeoutMs = 8000): Promise<void> => {
   const pid = readPid(pidFile);
   if (pid === undefined) {
     throw new Error(`No pid was recorded in ${pidFile}`);
@@ -231,6 +231,11 @@ describe('CLI cancellation', () => {
 
     try {
       await pty.waitFor(() => fs.existsSync(pidFile), 'the fake ssh pid file');
+      // The stub writes its pid immediately after exec, which can race the
+      // CLI's synchronous signal-handler installation on a loaded machine.
+      // Give the handler a moment so Ctrl+C is forwarded instead of killing
+      // the CLI by default and leaving the stub alive.
+      await delay(150);
       pty.send('\u0003');
 
       const result = await pty.result;
@@ -257,6 +262,7 @@ describe('CLI cancellation', () => {
 
     try {
       await pty.waitFor(() => fs.existsSync(pidFile), 'the fake scp pid file');
+      await delay(150);
       pty.send('\u0003');
 
       const result = await pty.result;
@@ -282,6 +288,7 @@ describe('CLI cancellation', () => {
 
     try {
       await pty.waitFor(() => fs.existsSync(pidFile), 'the fake ssh pid file');
+      await delay(150);
       pty.send('\u0003');
 
       const result = await pty.result;

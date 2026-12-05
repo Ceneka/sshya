@@ -2,6 +2,7 @@ import chalk from "../lib/color";
 import { fuzzySearch } from "../lib/fuzzy";
 import { getConnectionByAlias, getConnections, type Connection } from "../database";
 import { jsonEnabled } from "../output";
+import { linkConfigured } from "../link/configured";
 import { isPromptCancellation, cancelPrompt } from "./promptCancel";
 
 const getAliasChoices = () => {
@@ -54,6 +55,8 @@ export interface AliasResolutionFailure {
     ok: false;
     /** Top fuzzy candidates so agents can correct the typo themselves. */
     suggestions: string[];
+    /** Present when a lazybackup link is configured and a manual refresh may help. */
+    hint?: string;
 }
 
 export type AliasResolutionResult = AliasResolution | AliasResolutionFailure;
@@ -65,8 +68,10 @@ export interface ResolveAliasOptions {
 }
 
 const ALIAS_MISS_SYNC_TIMEOUT_MS = 3_000;
+const ALIAS_MISS_LOCK_TIMEOUT_MS = 1_000;
 const ALIAS_MISS_BACKOFF_MS = 30_000;
 const ALIAS_MISS_FAILURE_BACKOFF_MS = 60_000;
+const SYNC_HINT = 'run `sshya sync` to refresh from lazybackup';
 
 /**
  * One bounded, non-authorizing refresh when a command's alias is missing but a
@@ -103,7 +108,16 @@ export const syncLinkForAliasMiss = async (): Promise<boolean> => {
         if (state.lastError && state.lastAttemptAt && now - state.lastAttemptAt < ALIAS_MISS_FAILURE_BACKOFF_MS) {
             return false;
         }
-        await syncLink({ config, timeoutMs: ALIAS_MISS_SYNC_TIMEOUT_MS, authorize: 'off', aliasMiss: true });
+        await syncLink({
+            config,
+            timeoutMs: ALIAS_MISS_SYNC_TIMEOUT_MS,
+            // Do not sit behind a background child for the default 15 s: a
+            // missing alias is a typo far more often than a new server, and the
+            // caller already has a bounded 3 s fetch budget.
+            lockTimeoutMs: ALIAS_MISS_LOCK_TIMEOUT_MS,
+            authorize: 'off',
+            aliasMiss: true,
+        });
         return true;
     } catch {
         return false;
@@ -146,7 +160,12 @@ export const resolveAliasForCommand = async (
                 return { ok: true, alias: refreshed.alias, connection: refreshed, fuzzy: false };
             }
         }
-        return { ok: false, suggestions: await findAliasSuggestions(term) };
+        return {
+            ok: false,
+            suggestions: await findAliasSuggestions(term),
+            // Cheap file/env check: no network. The caller decides how to show it.
+            ...(linkConfigured() ? { hint: SYNC_HINT } : {}),
+        };
     }
 
     console.error(chalk.grey(`Using alias "${connection.alias}" for "${term}"`));

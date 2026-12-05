@@ -61,6 +61,20 @@ export class LinkedConnectionError extends Error {
   }
 }
 
+/**
+ * Thrown when a mutation would clear `readonly` on an entry that had it set.
+ * MCP passes `refuseReadonlyClear` so the check runs under the store lock: a
+ * concurrent writer cannot flip the flag between the caller's read and write.
+ */
+export class ReadonlyConnectionError extends Error {
+  readonly errorKind = 'connection_readonly';
+  readonly hint = 'Change it with the sshya CLI (sshya update).';
+  constructor(alias: string) {
+    super(`Connection "${alias}" is marked readonly; MCP cannot clear the flag or overwrite it.`);
+    this.name = 'ReadonlyConnectionError';
+  }
+}
+
 const normalizeLink = (link: unknown): ConnectionLink | undefined => {
   if (!link || typeof link !== 'object') {
     return undefined;
@@ -202,20 +216,45 @@ const parseStore = (raw: string | undefined, dbPath: string): Connection[] => {
   return connections;
 };
 
+const brokenStoreSymlinkError = (dbPath: string): StoreError =>
+  new StoreError(
+    `The connection store is a symlink whose target does not exist: ${dbPath}`,
+    'io_error',
+    'Create the symlink target or point SSHYA_DB at an existing file; the symlink was left untouched.',
+  );
+
 const statStore = (dbPath: string): fs.Stats | undefined => {
   // One stat instead of existsSync + statSync. Any failure (missing file, an
   // unreadable directory) used to be treated as an empty store; treating an
   // EACCES store as empty is exactly how a read-modify-write wipes it, so only
   // "missing" paths are empty now.
+  let stat: fs.Stats | undefined;
   try {
-    return fs.statSync(dbPath, { throwIfNoEntry: false });
+    stat = fs.statSync(dbPath, { throwIfNoEntry: false });
   } catch (err) {
     const code = errnoOf(err);
     if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return undefined;
+      stat = undefined;
+    } else {
+      throw storeIoError('Could not inspect the connection store at', dbPath, err);
+    }
+  }
+  if (stat) {
+    return stat;
+  }
+  // `stat` follows symlinks, so a dangling link looks like a missing store.
+  // Writing to it would replace the link with a regular file; fail instead.
+  try {
+    if (fs.lstatSync(dbPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw brokenStoreSymlinkError(dbPath);
+    }
+  } catch (err) {
+    if (err instanceof StoreError) {
+      throw err;
     }
     throw storeIoError('Could not inspect the connection store at', dbPath, err);
   }
+  return undefined;
 };
 
 const assertRegularFile = (stat: fs.Stats | undefined, dbPath: string): void => {
@@ -258,6 +297,32 @@ const ensureStoreDir = (): void => {
     fs.chmodSync(dbDir, 0o700);
   } catch (err) {
     throw storeIoError('Could not create the connection store directory at', dbDir, err);
+  }
+};
+
+/**
+ * Follow a symlinked store to its target. The atomic writer renames a temp file
+ * over the *target*, so a dotfiles setup (the store is a symlink) keeps the
+ * link instead of silently replacing it with a regular file.
+ *
+ * A dangling link is an error: writing would either replace the link or create
+ * the target with a different ownership layout, and the user's dotfile setup
+ * would be lost.
+ */
+const resolveStoreTarget = (dbPath: string): string => {
+  let linkStat: fs.Stats | undefined;
+  try {
+    linkStat = fs.lstatSync(dbPath, { throwIfNoEntry: false });
+  } catch (err) {
+    throw storeIoError('Could not inspect the connection store at', dbPath, err);
+  }
+  if (!linkStat?.isSymbolicLink()) {
+    return dbPath;
+  }
+  try {
+    return fs.realpathSync(dbPath);
+  } catch {
+    throw brokenStoreSymlinkError(dbPath);
   }
 };
 
@@ -328,9 +393,36 @@ export const readConnectionsUncached = (): Connection[] => {
  * rename. A crash at any point leaves either the old file or the new one; a
  * concurrent reader never sees a truncated store.
  */
+const ORPHAN_TEMP_MAX_AGE_MS = 60 * 60_000;
+
+/** Remove temp files a crashed writer left behind (same store directory). */
+const cleanupOrphanTempFiles = (dbDir: string, baseName: string, now: number = Date.now()): void => {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dbDir);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(`.${baseName}.`) || !entry.endsWith('.tmp')) {
+      continue;
+    }
+    const file = path.join(dbDir, entry);
+    try {
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      if (stat && now - stat.mtimeMs > ORPHAN_TEMP_MAX_AGE_MS) {
+        fs.rmSync(file, { force: true });
+      }
+    } catch {
+      // Best effort: cleanup must never fail a write.
+    }
+  }
+};
+
 const writeStore = (data: Connection[]): void => {
   ensureStoreDir();
-  const dbPath = getDbPath();
+  const configuredPath = getDbPath();
+  const dbPath = resolveStoreTarget(configuredPath);
   const dbDir = path.dirname(dbPath);
   const tmpPath = path.join(dbDir, `.${path.basename(dbPath)}.${process.pid}.${makeNonce()}.tmp`);
   let fd: number | undefined;
@@ -377,6 +469,8 @@ const writeStore = (data: Connection[]): void => {
     // Best effort; the rename is still atomic.
   }
 
+  cleanupOrphanTempFiles(dbDir, path.basename(dbPath));
+
   // Cache the stat of the file we renamed, but never another writer's: if the
   // inode changed after our rename, someone replaced the store and our data is
   // stale, so force the next read to hit disk.
@@ -388,7 +482,7 @@ const writeStore = (data: Connection[]): void => {
   }
   if (finalStat && tempStat && finalStat.ino === tempStat.ino) {
     storeCache = {
-      path: dbPath,
+      path: configuredPath,
       data,
       mtimeMs: finalStat.mtimeMs,
       ctimeMs: finalStat.ctimeMs,
@@ -401,10 +495,32 @@ const writeStore = (data: Connection[]): void => {
 };
 
 const STORE_LOCK_STALE_MS = 30_000;
+/**
+ * A lock with a *live* pid is never stolen on the normal 30 s timer: a slow
+ * writer (a network filesystem, a paused process) would otherwise lose its
+ * lock mid-write, and any write it had pending would be overwritten. Only a
+ * wedged process is reclaimed, after this much longer grace period.
+ */
+const STORE_LOCK_LIVE_STALE_MS = 10 * 60_000;
 const STORE_LOCK_DEFAULT_TIMEOUT_MS = 5_000;
+/** `<lock>.steal` serializes thieves; it is only held for a few syscalls. */
+const STEAL_LOCK_STALE_MS = 30_000;
 
 /** `<store>.lock`; the directory is created 0700 on first write. */
-export const getStoreLockPath = (dbPath: string = getDbPath()): string => `${dbPath}.lock`;
+export const getStoreLockPath = (dbPath: string = getDbPath()): string => {
+  // Canonicalize a symlinked store so the link path and the real path share one
+  // lock. A missing/broken link falls back to the configured path; the writer
+  // reports the real problem.
+  let target = dbPath;
+  try {
+    if (fs.lstatSync(dbPath).isSymbolicLink()) {
+      target = fs.realpathSync(dbPath);
+    }
+  } catch {
+    // Keep the configured path.
+  }
+  return `${target}.lock`;
+};
 
 export interface StoreLockOptions {
   /** How long to wait for a concurrent writer before failing with store_locked. */
@@ -423,18 +539,13 @@ interface StoreLockInfo {
   at?: number;
 }
 
-const readStoreLockInfo = (file: string): StoreLockInfo => {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, 'utf8').trim();
-  } catch {
-    return {};
-  }
-  if (!raw) {
+const parseStoreLockInfo = (raw: string): StoreLockInfo => {
+  const trimmed = raw.trim();
+  if (!trimmed) {
     return {};
   }
   try {
-    const parsed = JSON.parse(raw) as { pid?: unknown; nonce?: unknown; at?: unknown };
+    const parsed = JSON.parse(trimmed) as { pid?: unknown; nonce?: unknown; at?: unknown };
     return {
       ...(typeof parsed.pid === 'number' && Number.isFinite(parsed.pid) ? { pid: parsed.pid } : {}),
       ...(typeof parsed.nonce === 'string' && parsed.nonce ? { nonce: parsed.nonce } : {}),
@@ -442,12 +553,22 @@ const readStoreLockInfo = (file: string): StoreLockInfo => {
     };
   } catch {
     // Tolerate the old "<pid> <timestamp>" lock (or a partially written one).
-    const [pid, at] = raw.split(/\s+/);
+    const [pid, at] = trimmed.split(/\s+/);
     return {
       ...(Number.isFinite(Number(pid)) ? { pid: Number(pid) } : {}),
       ...(Number.isFinite(Number(at)) ? { at: Number(at) } : {}),
     };
   }
+};
+
+const readStoreLockInfo = (file: string): StoreLockInfo => {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return {};
+  }
+  return parseStoreLockInfo(raw);
 };
 
 /** A dead owner makes its lock stale immediately; EPERM means it is alive. */
@@ -460,60 +581,184 @@ const pidIsAlive = (pid: number): boolean => {
   }
 };
 
-const storeLockIsStale = (file: string, now: number): boolean => {
-  let mtime: number | undefined;
+const lockMtime = (file: string): number | undefined => {
   try {
-    mtime = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+    return fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs;
   } catch {
-    mtime = undefined;
+    return undefined;
   }
+};
+
+const lockIsStale = (
+  info: StoreLockInfo,
+  mtime: number | undefined,
+  now: number,
+  staleMs: number,
+  liveStaleMs: number,
+): boolean => {
   if (mtime === undefined) {
     return true;
   }
-  const info = readStoreLockInfo(file);
-  if (info.pid !== undefined && !pidIsAlive(info.pid)) {
+  const at = info.at ?? mtime;
+  if (info.pid === undefined) {
+    return now - at > staleMs;
+  }
+  if (!pidIsAlive(info.pid)) {
     return true;
   }
-  const at = info.at ?? mtime;
-  return now - at > STORE_LOCK_STALE_MS;
+  return now - at > liveStaleMs;
+};
+
+const storeLockIsStale = (file: string, now: number): boolean =>
+  lockIsStale(
+    readStoreLockInfo(file),
+    lockMtime(file),
+    now,
+    STORE_LOCK_STALE_MS,
+    STORE_LOCK_LIVE_STALE_MS,
+  );
+
+type LockCreateResult = { owner: StoreLockOwner } | { exists: true } | { error: unknown };
+
+/**
+ * Create a lock file with `wx` and write its owner metadata. If this process
+ * created the file but the metadata write failed (ENOSPC, EIO), the file is
+ * removed: otherwise every later mutation would wait the full lock timeout.
+ */
+const createStoreLockFile = (file: string, nonce: string): LockCreateResult => {
+  let fd: number | undefined;
+  let created = false;
+  try {
+    fd = fs.openSync(file, 'wx', 0o600);
+    created = true;
+    try {
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, nonce, at: Date.now() }));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+      fd = undefined;
+    }
+    return { owner: { file, pid: process.pid, nonce } };
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // The original error matters more.
+      }
+    }
+    if (!created) {
+      return errnoOf(err) === 'EEXIST' ? { exists: true } : { error: err };
+    }
+    // We created this file and failed to finish it: never leak a lock.
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Best effort.
+    }
+    return { error: err };
+  }
+};
+
+const releaseOwnedLock = (file: string, nonce: string): void => {
+  // Only the process that holds this exact nonce may remove the lock.
+  if (readStoreLockInfo(file).nonce !== nonce) {
+    return;
+  }
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // Best effort: a leftover lock goes stale after the threshold.
+  }
 };
 
 /**
- * Remove a stale lock without deleting one another process just created:
- * re-read it immediately before the rename and only move the exact content we
- * judged stale. `rename` also makes the steal winner-take-all.
+ * Take `<lock>.steal` so only one process at a time can replace a stale lock.
+ * Without it, two thieves read the same stale content and both rename: the
+ * second moves the *fresh* lock the first just created, and both enter the
+ * critical section. A dead or very old mutex is reclaimed.
+ */
+const acquireStealMutex = (file: string, now: number): string | undefined => {
+  const mutex = `${file}.steal`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const nonce = makeNonce();
+    const created = createStoreLockFile(mutex, nonce);
+    if ('owner' in created) {
+      return nonce;
+    }
+    if ('error' in created) {
+      return undefined;
+    }
+    const info = readStoreLockInfo(mutex);
+    if (!lockIsStale(info, lockMtime(mutex), now, STEAL_LOCK_STALE_MS, STEAL_LOCK_STALE_MS)) {
+      return undefined;
+    }
+    // Move the stale mutex aside; rename keeps concurrent reclaimers honest.
+    const grave = `${mutex}.stale.${makeNonce()}`;
+    try {
+      fs.renameSync(mutex, grave);
+    } catch {
+      return undefined;
+    }
+    try {
+      fs.rmSync(grave, { force: true });
+    } catch {
+      // Best effort.
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Remove a stale store lock while holding `<lock>.steal`. Re-read the content
+ * and compare the nonce immediately before the rename, so a lock another
+ * process created after our first read is never moved away.
  */
 const stealStoreLock = (file: string, now: number): boolean => {
-  let first: string;
+  const mutexNonce = acquireStealMutex(file, now);
+  if (!mutexNonce) {
+    return false;
+  }
   try {
-    first = fs.readFileSync(file, 'utf8');
-  } catch {
+    let first: string;
+    try {
+      first = fs.readFileSync(file, 'utf8');
+    } catch {
+      return true;
+    }
+    if (!storeLockIsStale(file, now)) {
+      return false;
+    }
+    let second: string;
+    try {
+      second = fs.readFileSync(file, 'utf8');
+    } catch {
+      return true;
+    }
+    const firstInfo = parseStoreLockInfo(first);
+    const secondInfo = parseStoreLockInfo(second);
+    if (
+      first !== second
+      || (firstInfo.pid ?? -1) !== (secondInfo.pid ?? -1)
+      || (firstInfo.nonce ?? '') !== (secondInfo.nonce ?? '')
+    ) {
+      return false;
+    }
+    const grave = `${file}.stale.${makeNonce()}`;
+    try {
+      fs.renameSync(file, grave);
+    } catch {
+      return false;
+    }
+    try {
+      fs.rmSync(grave, { force: true });
+    } catch {
+      // Best effort.
+    }
     return true;
+  } finally {
+    releaseOwnedLock(`${file}.steal`, mutexNonce);
   }
-  if (!storeLockIsStale(file, now)) {
-    return false;
-  }
-  let second: string;
-  try {
-    second = fs.readFileSync(file, 'utf8');
-  } catch {
-    return true;
-  }
-  if (first !== second) {
-    return false;
-  }
-  const grave = `${file}.stale.${makeNonce()}`;
-  try {
-    fs.renameSync(file, grave);
-  } catch {
-    return false;
-  }
-  try {
-    fs.rmSync(grave, { force: true });
-  } catch {
-    // Best effort.
-  }
-  return true;
 };
 
 // SharedArrayBuffer + Atomics.wait is the only portable synchronous sleep in
@@ -525,6 +770,16 @@ const sleepSync = (ms: number): void => {
   }
 };
 
+const lockTimeoutError = (file: string, timeoutMs: number): StoreError =>
+  new StoreError(
+    `Timed out after ${timeoutMs}ms waiting for the connection store lock ${file}.`,
+    'store_locked',
+    'Another sshya process is writing the store. Retry in a moment; if no sshya process is running, remove the lock file.',
+  );
+
+const storeLockBackoff = (remaining: number, attempt: number): number =>
+  Math.min(remaining, Math.min(100, 5 * 2 ** Math.min(attempt, 4)) + Math.floor(Math.random() * 10));
+
 const acquireStoreLock = (options: StoreLockOptions = {}): StoreLockOwner => {
   ensureStoreDir();
   const file = getStoreLockPath();
@@ -533,20 +788,12 @@ const acquireStoreLock = (options: StoreLockOptions = {}): StoreLockOwner => {
   let attempt = 0;
 
   for (;;) {
-    const nonce = makeNonce();
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, nonce, at: Date.now() }));
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      return { file, pid: process.pid, nonce };
-    } catch (err) {
-      if (errnoOf(err) !== 'EEXIST') {
-        throw storeIoError('Could not create the connection store lock at', file, err);
-      }
+    const created = createStoreLockFile(file, makeNonce());
+    if ('owner' in created) {
+      return created.owner;
+    }
+    if ('error' in created) {
+      throw storeIoError('Could not create the connection store lock at', file, created.error);
     }
 
     const now = Date.now();
@@ -556,28 +803,51 @@ const acquireStoreLock = (options: StoreLockOptions = {}): StoreLockOwner => {
 
     const remaining = deadline - now;
     if (remaining <= 0) {
-      throw new StoreError(
-        `Timed out after ${timeoutMs}ms waiting for the connection store lock ${file}.`,
-        'store_locked',
-        'Another sshya process is writing the store. Retry in a moment; if no sshya process is running, remove the lock file.',
-      );
+      throw lockTimeoutError(file, timeoutMs);
     }
-    const backoff = Math.min(remaining, Math.min(100, 5 * 2 ** Math.min(attempt++, 4)) + Math.floor(Math.random() * 10));
-    sleepSync(backoff);
+    sleepSync(storeLockBackoff(remaining, attempt++));
   }
 };
 
-const releaseStoreLock = (owner: StoreLockOwner): void => {
-  // Only the process that holds this exact nonce may remove the lock.
-  if (readStoreLockInfo(owner.file).nonce !== owner.nonce) {
-    return;
-  }
-  try {
-    fs.rmSync(owner.file, { force: true });
-  } catch {
-    // Best effort: a leftover lock goes stale after 30 s.
+/**
+ * Async twin of `acquireStoreLock`: the MCP server must not block its event
+ * loop (and every other in-flight tool call) with `Atomics.wait` for seconds.
+ * The wait between attempts yields to timers and I/O; the critical section
+ * itself stays synchronous and short.
+ */
+const acquireStoreLockAsync = async (options: StoreLockOptions = {}): Promise<StoreLockOwner> => {
+  ensureStoreDir();
+  const file = getStoreLockPath();
+  const timeoutMs = Math.max(25, options.timeoutMs ?? STORE_LOCK_DEFAULT_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+
+  for (;;) {
+    const created = createStoreLockFile(file, makeNonce());
+    if ('owner' in created) {
+      return created.owner;
+    }
+    if ('error' in created) {
+      throw storeIoError('Could not create the connection store lock at', file, created.error);
+    }
+
+    const now = Date.now();
+    if (stealStoreLock(file, now)) {
+      continue;
+    }
+
+    const remaining = deadline - now;
+    if (remaining <= 0) {
+      throw lockTimeoutError(file, timeoutMs);
+    }
+    const backoff = storeLockBackoff(remaining, attempt++);
+    await new Promise<void>(resolve => {
+      setTimeout(resolve, backoff);
+    });
   }
 };
+
+const releaseStoreLock = (owner: StoreLockOwner): void => releaseOwnedLock(owner.file, owner.nonce);
 
 let storeLockDepth = 0;
 
@@ -596,6 +866,32 @@ export const withStoreLock = <T>(fn: () => T, options: StoreLockOptions = {}): T
   }
 
   const owner = acquireStoreLock(options);
+  storeLockDepth = 1;
+  try {
+    return fn();
+  } finally {
+    storeLockDepth = 0;
+    releaseStoreLock(owner);
+  }
+};
+
+/**
+ * Async acquisition for long-lived processes (the MCP server). Waits for the
+ * lock with timers instead of `Atomics.wait`, then runs `fn` synchronously while
+ * the lock is held. `fn` must be synchronous: the reentrancy depth is a plain
+ * counter, so awaiting inside it would let another request bypass the lock.
+ */
+export const withStoreLockAsync = async <T>(fn: () => T, options: StoreLockOptions = {}): Promise<T> => {
+  if (storeLockDepth > 0) {
+    storeLockDepth += 1;
+    try {
+      return fn();
+    } finally {
+      storeLockDepth -= 1;
+    }
+  }
+
+  const owner = await acquireStoreLockAsync(options);
   storeLockDepth = 1;
   try {
     return fn();
@@ -745,6 +1041,15 @@ export const removeConnection = (alias: string) => {
   });
 };
 
+export interface MutateConnectionOptions {
+  /**
+   * Refuse to clear `readonly` from inside the lock. MCP sets this so the
+   * check cannot be raced by a writer that sets the flag after the caller's
+   * pre-check (the flag is sticky for agents).
+   */
+  refuseReadonlyClear?: boolean;
+}
+
 export const updateConnection = (
   alias: string,
   newUser: string,
@@ -754,6 +1059,7 @@ export const updateConnection = (
   newRemotePath?: string,
   newAlias?: string,
   newReadonly?: boolean,
+  options: MutateConnectionOptions = {},
 ) => {
   return mutateStore(connections => {
     const index = connections.findIndex(connection => connection.alias === alias);
@@ -762,6 +1068,9 @@ export const updateConnection = (
     }
 
     const connection: Connection = { ...connections[index]! };
+    if (options.refuseReadonlyClear && connection.readonly === true && newReadonly === false) {
+      throw new ReadonlyConnectionError(connection.alias);
+    }
     const normalizedAlias = (newAlias ?? alias).trim();
     if (!normalizedAlias) {
       throw new Error('Alias cannot be empty.');
@@ -828,6 +1137,7 @@ export const upsertConnection = (
     readonly?: boolean;
   },
   overwrite: boolean = false,
+  options: MutateConnectionOptions = {},
 ) => {
   const wantedAlias = data.alias.trim();
   return mutateStore(connections => {
@@ -842,6 +1152,9 @@ export const upsertConnection = (
     }
 
     const existing: Connection = { ...connections[index]! };
+    if (options.refuseReadonlyClear && existing.readonly === true && data.readonly === false) {
+      throw new ReadonlyConnectionError(existing.alias);
+    }
     if (existing.link) {
       const link = { ...existing.link };
       const nextPort = data.port === undefined ? existing.port : normalizeOptionalString(data.port);
@@ -913,13 +1226,56 @@ const USAGE_THROTTLE_MS = 60_000;
 const USAGE_LOCK_TIMEOUT_MS = 250;
 
 /**
+ * Compute the next store for a usage update, or undefined when nothing should
+ * be written. Within the throttle window only a connection that is already the
+ * most recently used one is skipped: skipping a *different* alias would leave
+ * it behind the previous command in the picker (A, B, A used to reorder to
+ * B, A). A batch marks every requested alias at once, so a multi-host run
+ * does not leave one of its own hosts older than the rest.
+ */
+const applyUsageUpdate = (
+  connections: Connection[],
+  wanted: Set<string>,
+  now: number,
+): Connection[] | undefined => {
+  let latest = 0;
+  for (const connection of connections) {
+    if (typeof connection.lastUsed === 'number' && connection.lastUsed > latest) {
+      latest = connection.lastUsed;
+    }
+  }
+  const needsWrite = connections.some(connection =>
+    wanted.has(connection.alias)
+    && !(
+      typeof connection.lastUsed === 'number'
+      && now - connection.lastUsed < USAGE_THROTTLE_MS
+      && connection.lastUsed >= latest
+    ),
+  );
+  if (!needsWrite) {
+    return undefined;
+  }
+  return connections.map(connection =>
+    wanted.has(connection.alias) ? { ...connection, lastUsed: now } : connection,
+  );
+};
+
+const writeUsage = (wanted: Set<string>): void => {
+  const connections = readConnectionsUncached();
+  const next = applyUsageUpdate(connections, wanted, Date.now());
+  if (next) {
+    writeStore(next);
+  }
+};
+
+/**
  * Record usage for several aliases with a single read/write of the store.
  * `run_on_many` updates up to 50 hosts per call; one write per call keeps the
  * long-lived MCP server from rewriting the whole file once per host.
  *
  * Best effort by design: a read-only store, a busy lock, or a full disk must
- * not break `run`/`connect`/`print`. Connections used within the last minute
- * are skipped, which removes most of the write traffic (and races).
+ * not break `run`/`connect`/`print`. An alias used within the last minute is
+ * skipped only when it is already the most recent one.
  */
 export const recordConnectionsUsage = (aliases: Iterable<string>) => {
   const wanted = new Set(aliases);
@@ -928,27 +1284,24 @@ export const recordConnectionsUsage = (aliases: Iterable<string>) => {
   }
 
   try {
-    withStoreLock(() => {
-      const connections = readConnectionsUncached();
-      const now = Date.now();
-      let changed = false;
-      const next = connections.map(connection => {
-        if (!wanted.has(connection.alias)) {
-          return connection;
-        }
-        if (typeof connection.lastUsed === 'number' && now - connection.lastUsed < USAGE_THROTTLE_MS) {
-          return connection;
-        }
-        changed = true;
-        return { ...connection, lastUsed: now };
-      });
-      if (changed) {
-        writeStore(next);
-      }
-    }, { timeoutMs: USAGE_LOCK_TIMEOUT_MS });
+    withStoreLock(() => writeUsage(wanted), { timeoutMs: USAGE_LOCK_TIMEOUT_MS });
   } catch {
     // Usage tracking is not worth failing a command (read-only store, lock
     // contention, ENOSPC).
+  }
+};
+
+/** MCP variant: waits for the lock without blocking the server event loop. */
+export const recordConnectionsUsageAsync = async (aliases: Iterable<string>): Promise<void> => {
+  const wanted = new Set(aliases);
+  if (wanted.size === 0) {
+    return;
+  }
+
+  try {
+    await withStoreLockAsync(() => writeUsage(wanted), { timeoutMs: USAGE_LOCK_TIMEOUT_MS });
+  } catch {
+    // Same best-effort contract as the synchronous variant.
   }
 };
 

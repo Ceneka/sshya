@@ -45,7 +45,7 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  process.exitCode = originalExitCode;
+  process.exitCode = originalExitCode ?? 0;
   for (const key of ENV_KEYS) {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
@@ -87,6 +87,23 @@ const seedLinked = (fingerprint?: string, keyPath?: string) => {
       ...(fingerprint ? { deviceKey: fingerprint } : {}),
     },
   }]);
+};
+
+const seedManyLinked = (count: number, fingerprint: string, keyPath: string) => {
+  replaceConnections(Array.from({ length: count }, (_, index) => ({
+    id: index + 1,
+    alias: `web-${index}`,
+    user: 'root',
+    host: `10.0.0.${index + 1}`,
+    key_path: keyPath,
+    link: {
+      source: 'lazybackup' as const,
+      id: `s${index + 1}`,
+      name: `Web ${index}`,
+      auth: 'key' as const,
+      deviceKey: fingerprint,
+    },
+  })));
 };
 
 describe('link revoke', () => {
@@ -135,6 +152,65 @@ describe('link revoke', () => {
     expect(readStoredLinkConfig()?.authorizeKeys).toBe(false);
   });
 
+  test('revokes several servers with bounded concurrency and one deadline', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const current = ensureDeviceKey();
+    seedManyLinked(6, current.fingerprint, current.path);
+    let active = 0;
+    let maxActive = 0;
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      active -= 1;
+      return jsonResponse({ status: 'removed' });
+    }) as unknown as typeof fetch;
+
+    const result = await captureJson(() => linkRevokeCommand({ json: true }));
+
+    expect(requests).toBe(6);
+    expect(maxActive).toBeGreaterThan(1);
+    expect(maxActive).toBeLessThanOrEqual(4);
+    expect(result).toMatchObject({ ok: true, authorizeKeys: false, authorizeKeysEffective: false });
+    expect([...result.revoked].sort()).toEqual(['web-0', 'web-1', 'web-2', 'web-3', 'web-4', 'web-5']);
+    expect(result.skipped).toEqual([]);
+    expect(getConnections().every(connection => connection.link?.deviceKey === undefined)).toBe(true);
+  });
+
+  test('servers the global deadline never reached are skipped, not failed', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    const current = ensureDeviceKey();
+    seedManyLinked(3, current.fingerprint, current.path);
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      return jsonResponse({ status: 'removed' });
+    }) as unknown as typeof fetch;
+
+    const result = await captureJson(() => linkRevokeCommand({ json: true, budgetMs: 0 }));
+
+    expect(requests).toBe(0);
+    expect(result.ok).toBe(false);
+    expect(result.revoked).toEqual([]);
+    expect([...result.skipped].sort()).toEqual(['web-0', 'web-1', 'web-2']);
+    expect(result.hint).toContain('revoke');
+    expect(process.exitCode).toBe(1);
+    // The opt-out is still persisted so a later sync cannot re-authorize.
+    expect(readStoredLinkConfig()?.authorizeKeys).toBe(false);
+  });
+
+  test('reports when SSHYA_LINK_AUTHORIZE re-enables authorizing after the opt-out', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    process.env.SSHYA_LINK_AUTHORIZE = '1';
+
+    const result = await captureJson(() => linkRevokeCommand({ json: true }));
+
+    expect(result).toMatchObject({ ok: true, authorizeKeys: false, authorizeKeysEffective: true });
+    expect(readStoredLinkConfig()?.authorizeKeys).toBe(false);
+  });
+
   test('works with an environment-only link and persists the opt-out', async () => {
     process.env.SSHYA_LINK_URL = 'https://lb.test';
     process.env.SSHYA_LINK_TOKEN = 'tok';
@@ -172,6 +248,43 @@ describe('link key with an environment-only link', () => {
       url: 'https://lb.test',
       vaultKeys: { k1: keyFile },
     });
+  });
+});
+
+describe('link key with a concurrent link set', () => {
+  test('aborts instead of reverting the new URL and token', async () => {
+    saveLinkConfig({ url: 'https://old.test', token: 'old-token' });
+    const keyFile = path.join(tempDir, 'mapped_key');
+    fs.writeFileSync(keyFile, 'key material', 'utf8');
+
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    let releaseFetch!: () => void;
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve; });
+    globalThis.fetch = (async (input: string) => {
+      markStarted();
+      await gate;
+      if (input.endsWith('/api/servers')) return jsonResponse([]);
+      if (input.endsWith('/api/ssh-keys')) {
+        return jsonResponse({ storedKeys: [{ id: 'k1', name: 'Vault key' }] });
+      }
+      throw new Error(`unexpected ${input}`);
+    }) as typeof fetch;
+
+    const pending = captureJson(() => linkKeyCommand('k1', keyFile, { json: true }));
+    await started;
+    // `link set B` lands while the key fetch is in flight.
+    saveLinkConfig({ url: 'https://new.test', token: 'new-token' });
+    releaseFetch();
+
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('changed');
+
+    const stored = readStoredLinkConfig();
+    expect(stored?.url).toBe('https://new.test');
+    expect(stored?.token).toBe('new-token');
+    expect(stored?.vaultKeys).toBeUndefined();
   });
 });
 
@@ -231,6 +344,23 @@ describe('link set with another URL', () => {
     }));
 
     expect(readLinkState().lastSyncAt).toBe(123);
+  });
+});
+
+describe('link unset ordering', () => {
+  test('keeps link.json when the store write fails', async () => {
+    saveLinkConfig({ url: 'https://lb.test', token: 'tok' });
+    seedLinked('SHA256:x');
+    fs.writeFileSync(process.env.SSHYA_DB!, '[null]');
+
+    const result = await captureJson(() => linkUnsetCommand({ json: true }));
+
+    expect(result.ok).toBe(false);
+    expect(result.errorKind).toBe('store_invalid');
+    // The linked entries were not detached, so the config must survive for a
+    // retry instead of leaving them linked but unmanageable.
+    expect(fs.existsSync(getLinkConfigPath())).toBe(true);
+    expect(readStoredLinkConfig()?.url).toBe('https://lb.test');
   });
 });
 

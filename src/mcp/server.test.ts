@@ -4,7 +4,14 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { getConnectionByAlias, getConnections, initDB, upsertConnection } from '../database';
+import {
+  getConnectionByAlias,
+  getConnections,
+  getStoreLockPath,
+  initDB,
+  replaceConnections,
+  upsertConnection,
+} from '../database';
 import { createMcpPolicy, parseAliasList, resolveMcpPolicy } from './policy';
 import { createMcpServer, type McpServerOptions } from './server';
 
@@ -1262,6 +1269,68 @@ describe('MCP store failures', () => {
       expect(result.data.invalid.some(issue => issue.errorKind === 'duplicate')).toBe(true);
       expect(getConnectionByAlias('dup')?.host).toBe('one.example.test');
     });
+  });
+
+  test('a linked alias is a warning, not an invalid import', async () => {
+    replaceConnections([{
+      id: 1,
+      alias: 'web',
+      user: 'root',
+      host: '10.0.0.1',
+      link: { source: 'lazybackup', id: 's1' },
+    }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        ok: boolean;
+        imported: string[];
+        skipped: string[];
+        invalid: Array<{ alias?: string; errorKind?: string }>;
+        warnings?: Array<{ alias: string; errorKind: string }>;
+      }>(client, 'import_connections', {
+        connections: [
+          { alias: 'web', user: 'root', host: '10.0.0.1' },
+          { alias: 'local', user: 'u', host: 'local.example.test' },
+        ],
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.data.ok).toBe(true);
+      expect(result.data.imported).toEqual(['local']);
+      expect(result.data.skipped).toContain('web');
+      expect(result.data.invalid).toEqual([]);
+      expect(result.data.warnings).toMatchObject([{ alias: 'web', errorKind: 'linked_connection' }]);
+    });
+
+    expect(getConnectionByAlias('web')?.link?.id).toBe('s1');
+    expect(getConnectionByAlias('local')?.host).toBe('local.example.test');
+  });
+
+  test('a busy store lock does not freeze list_connections or other tool calls', async () => {
+    seed([{ alias: 'web' }]);
+    const lockPath = getStoreLockPath();
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'other', at: Date.now() }));
+
+    await withServer({}, async (client) => {
+      const pendingAdd = callJson<{ ok: boolean }>(client, 'add_connection', {
+        alias: 'queued',
+        user: 'u',
+        host: 'queued.example.test',
+      });
+      // This timer only fires if the add handler yielded the event loop.
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const listStarted = Date.now();
+      await callJson(client, 'list_connections');
+      expect(Date.now() - listStarted).toBeLessThan(1_000);
+
+      // Let the queued add finish, then confirm it really ran.
+      fs.rmSync(lockPath, { force: true });
+      const added = await pendingAdd;
+      expect(added.isError).toBe(false);
+      expect(added.data.ok).toBe(true);
+    });
+
+    expect(getConnectionByAlias('queued')?.host).toBe('queued.example.test');
   });
 
   test('overwrite keeps fields the import entry omits', async () => {

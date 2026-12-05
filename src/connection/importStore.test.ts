@@ -63,6 +63,9 @@ describe('applyImport', () => {
 
     expect(outcome.ok).toBe(false);
     expect(outcome.errors[0]).toContain('already exists');
+    // Nothing was written, so nothing may be reported as imported/updated.
+    expect(outcome.imported).toEqual([]);
+    expect(outcome.updated).toEqual([]);
     expect(fs.readFileSync(dbPath, 'utf8')).toBe(before);
     expect(aliases()).toEqual(['one']);
   });
@@ -149,7 +152,7 @@ describe('sshya import CLI wrapper', () => {
       await importConnectionsPrompt(file, { strategy: strategy as never, json: true });
     } finally {
       process.stdout.write = originalStdout;
-      process.exitCode = previousExit;
+      process.exitCode = previousExit ?? 0;
     }
   };
 

@@ -44,11 +44,19 @@ export const autoSyncForCli = async (json: boolean, options: AutoSyncForCliOptio
   if (plan.action === 'skip') {
     return;
   }
-  if (plan.action === 'background' && options.entryPath && spawnBackgroundSync(options.entryPath)) {
-    return;
+  let spawned = false;
+  if (plan.action === 'background' && options.entryPath) {
+    spawned = spawnBackgroundSync(options.entryPath);
+    if (spawned) {
+      return;
+    }
   }
   const { autoSync } = await import('./sync');
   await autoSync({
+    // A failed spawn already recorded `lastAttemptAt`; without ignoring it the
+    // foreground fallback would be skipped by the 60 s backoff and the command
+    // would keep using a stale store until the next invocation.
+    ...(spawned === false && plan.action === 'background' ? { ignoreRecentAttempt: true } : {}),
     onError: err => {
       if (!json && process.stderr.isTTY) {
         const message = err instanceof Error ? err.message : String(err);
