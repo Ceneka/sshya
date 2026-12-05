@@ -1215,9 +1215,10 @@ describe('MCP tool budget', () => {
     await withServer({}, async (client) => {
       const list = await client.listTools();
       const raw = JSON.stringify(list);
-      // ~2,390 tokens at chars/4. Descriptions are one short sentence and
-      // parameter descriptions live in sshya://guide; raise this deliberately.
-      expect(raw.length).toBeLessThanOrEqual(9_800);
+      // ~2,600 tokens at chars/4 for 17 tools (10,380 chars when set). Tool
+      // descriptions are one short sentence and details live in sshya://guide;
+      // raise this deliberately.
+      expect(raw.length).toBeLessThanOrEqual(10_700);
       expect(raw).toContain('"additionalProperties":false');
 
       const runCommand = list.tools.find(tool => tool.name === 'run_command');

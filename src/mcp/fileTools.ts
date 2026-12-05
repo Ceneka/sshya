@@ -24,6 +24,7 @@ import { executeSshCommand, type RunResult } from '../connection/run';
 import { getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
 import { quoteRemotePath, quoteShellArg } from '../helpers/shell';
 import { resolveMcpHostKeyChecking } from '../helpers/ssh';
+import { aliasNotFound } from './aliasErrors';
 import type { McpPolicy } from './policy';
 
 type ToolResult = {
@@ -67,9 +68,13 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_READ_MAX_BYTES = 16 * 1024;
 const MAX_READ_MAX_BYTES = 1024 * 1024;
 const MAX_READ_LINES = 5000;
+const DEFAULT_LIST_ENTRIES = 200;
+const MAX_LIST_ENTRIES = 1000;
 const MAX_EDIT_FILE_BYTES = 2 * 1024 * 1024;
 const WRITE_CAPTURE_BYTES = 16 * 1024;
 const GREP_HINT = 'Check the pattern and search path: use a valid extended regex (fixed: true for literals) and an existing path.';
+const GREP_INVALID_PATTERN_HINT = 'The pattern is not a valid extended regex. Escape characters such as ( ) [ ] { } + ? | . * \\ or set fixed: true for a literal search.';
+const DEFAULT_GREP_EXCLUDES = ['.git', 'node_modules'];
 
 /** Failure kinds that mean the SSH transport itself failed, not grep. */
 const SSH_LAYER_ERROR_KINDS = new Set([
@@ -203,6 +208,10 @@ export const buildAtomicWriteCommand = (options: AtomicWriteOptions): string => 
     `if [ -e "$__sshya_p" ] && [ ! -f "$__sshya_p" ]; then ${fail('not_a_regular_file')}; fi`,
     ...atomicTempLines(tempSuffix()),
     'rm -f "$__sshya_tmp"',
+    // Create the temp file private so a 0600 target (for example `.env`) is
+    // never world-readable while it is being written. preserveMetadataLines
+    // restores the target's mode before the rename; a brand-new file stays 0600.
+    'umask 077',
   ];
 
   if (options.append) {
@@ -305,6 +314,12 @@ const fileErrorInfo = (kind: string, remotePath: string): FileErrorInfo => {
         message: `Remote path is a directory, not a file: ${remotePath}`,
         errorKind: 'is_a_directory',
         hint: 'Pass a file path; use run_command with ls or find to inspect the directory.',
+      };
+    case 'not_a_directory':
+      return {
+        message: `Remote path is not a directory: ${remotePath}`,
+        errorKind: 'not_a_directory',
+        hint: 'Pass a directory path; use stat_remote to check the entry type.',
       };
     case 'is_symlink':
       return {
@@ -427,6 +442,35 @@ const truncateToBytes = (text: string, maxBytes: number): string => {
   return trimIncompleteTail(slice).toString('utf8');
 };
 
+/**
+ * Keep the last bytes of `buffer` for a `tail` read, starting on a line
+ * boundary so the caller never sees a half line from the middle of the file. A
+ * body that is one long line keeps its bytes (there is no boundary to align
+ * to). Working on bytes keeps a cut inside a multibyte character from turning
+ * into U+FFFD.
+ */
+const truncateBufferFromEnd = (
+  buffer: Buffer,
+  maxBytes: number,
+): { text: string; truncated: boolean } => {
+  if (buffer.length <= maxBytes) {
+    return { text: buffer.toString('utf8'), truncated: false };
+  }
+  let slice = buffer.subarray(buffer.length - maxBytes);
+  // A byte cut can land inside a multibyte character; drop the continuation
+  // bytes so decoding does not produce U+FFFD.
+  let start = 0;
+  while (start < 3 && start < slice.length && (slice[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  slice = slice.subarray(start);
+  const newline = slice.indexOf(0x0a);
+  return {
+    text: (newline >= 0 ? slice.subarray(newline + 1) : slice).toString('utf8'),
+    truncated: true,
+  };
+};
+
 const lineNumberAt = (text: string, offset: number): number => {
   let line = 1;
   for (let index = 0; index < offset; index += 1) {
@@ -546,34 +590,48 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
   server.registerTool(
     'read_remote_file',
     {
-      title: 'Read a remote file range',
-      description: 'Read a line range of a remote text file with numbered lines and totalLines. Prefer over cat.',
+      description: 'Read numbered lines from a remote text file.',
       inputSchema: {
         alias: z.string().min(1).describe('Exact connection alias'),
-        path: z.string().min(1).describe('Remote path (relative to remotePath)'),
+        path: z.string().min(1).describe('Remote path'),
         offset: z.number().int().min(1).max(10_000_000).optional().describe('First line (default 1)'),
         limit: z.number().int().min(1).max(MAX_READ_LINES).optional().describe('Max lines (default 200)'),
+        tail: z.number().int().min(1).max(MAX_READ_LINES).optional().describe('Last N lines (not with offset)'),
         maxBytes: z.number().int().min(1).max(MAX_READ_MAX_BYTES).optional().describe('Max bytes (default 16384)'),
         lineNumbers: z.boolean().optional().describe('Number lines (default true)'),
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ alias, path: remotePath, offset, limit, maxBytes, lineNumbers }) => {
+    async ({ alias, path: remotePath, offset, limit, tail, maxBytes, lineNumbers }) => {
       if (!policy.isAliasAllowed(alias)) {
         return aliasDenial(policy, alias);
       }
+      if (offset !== undefined && tail !== undefined) {
+        return failResult(
+          'Pass offset or tail, not both.',
+          'invalid_input',
+          'Use offset for a forward range or tail for the last N lines.',
+        );
+      }
       const connection = getConnectionByAlias(alias);
       if (!connection) {
-        return failResult(`Alias not found: ${alias}`);
+        return aliasNotFound(policy, alias);
       }
 
       const startLine = offset ?? 1;
-      const endLine = startLine + (limit ?? 200) - 1;
+      const lineLimit = tail ?? (limit ?? 200);
+      const endLine = startLine + lineLimit - 1;
       const byteLimit = maxBytes ?? DEFAULT_READ_MAX_BYTES;
       const sentinel = newSentinel();
       const target = remoteOperand(remotePath);
       // One extra block so a byte-truncated read is detectable locally.
       const ddBlocks = Math.ceil((byteLimit + 1) / 4096);
+      // `tail -c` keeps the last bytes, so a tail read does not have to walk to
+      // the end of the file twice with `sed`; the partial first line is dropped
+      // locally at a newline boundary.
+      const bodyCommand = tail !== undefined
+        ? `tail -n ${tail} < "$__sshya_p" | tail -c ${byteLimit + 1}`
+        : `sed -n '${startLine},${endLine}p' < "$__sshya_p" | LC_ALL=C dd bs=4096 count=${ddBlocks} 2>/dev/null`;
 
       const command = [
         `__sshya_p=${target}`,
@@ -584,11 +642,14 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         // because it does not split records.
         'sed -n \'$=\' < "$__sshya_p"',
         `printf '${sentinel}\\n'`,
-        `sed -n '${startLine},${endLine}p' < "$__sshya_p" | LC_ALL=C dd bs=4096 count=${ddBlocks} 2>/dev/null`,
+        bodyCommand,
       ].join('\n');
 
       const result = await runRemote(connection, command, {
         maxOutputBytes: byteLimit + 8192,
+        // A tail cut must be decoded after trimming to a line boundary, so a
+        // multibyte character split by `tail -c` does not become U+FFFD.
+        captureStdoutBytes: tail !== undefined,
       });
 
       const tag = parseTaggedOutput(result.stdout, sentinel);
@@ -610,31 +671,50 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       }
 
       const rawBody = parts.slice(2).join(`${sentinel}\n`);
-      const body = truncateToBytes(rawBody, byteLimit);
-      const byteTruncated = body.length !== rawBody.length;
+      let body: string;
+      let byteTruncated: boolean;
+      if (tail !== undefined) {
+        const rawTail = result.stdoutBuffer === undefined
+          ? undefined
+          : rawContentAfterSentinel(result.stdoutBuffer, sentinel);
+        const trimmed = truncateBufferFromEnd(rawTail ?? Buffer.from(rawBody, 'utf8'), byteLimit);
+        body = trimmed.text;
+        byteTruncated = trimmed.truncated || result.stdoutTruncated;
+      } else {
+        byteTruncated = Buffer.byteLength(rawBody, 'utf8') > byteLimit || result.stdoutTruncated;
+        body = truncateToBytes(rawBody, byteLimit);
+      }
       const endsWithNewline = body.endsWith('\n');
       const lines = body === ''
         ? []
         : body.split('\n').slice(0, endsWithNewline ? -1 : undefined);
-      const lastLine = lines.length > 0 ? startLine + lines.length - 1 : startLine - 1;
-      const truncated = byteTruncated || (lines.length > 0 && lastLine < totalLines);
+      const firstLine = tail !== undefined
+        ? Math.max(1, totalLines - lines.length + 1)
+        : startLine;
+      const lastLine = lines.length > 0
+        ? (tail !== undefined ? totalLines : firstLine + lines.length - 1)
+        : firstLine - 1;
+      const hasMore = lines.length > 0 && lastLine < totalLines;
+      const truncated = byteTruncated || hasMore;
 
-      const width = Math.max(4, String(Math.max(lastLine, startLine)).length);
+      const width = Math.max(4, String(Math.max(lastLine, firstLine)).length);
       const content = lineNumbers === false
         ? body
         : lines
-          .map((line, index) => `${String(startLine + index).padStart(width)}\t${line}`)
+          .map((line, index) => `${String(firstLine + index).padStart(width)}\t${line}`)
           .join('\n') + (endsWithNewline && lines.length > 0 ? '\n' : '');
 
       return ok({
         ok: true,
         path: remotePath,
         content,
-        startLine,
+        startLine: firstLine,
         endLine: lastLine,
         totalLines,
         truncated,
-        ...(startLine > totalLines
+        hasMore,
+        ...(hasMore ? { nextOffset: lastLine + 1 } : {}),
+        ...(totalLines > 0 && startLine > totalLines
           ? { hint: `offset ${startLine} is past the end of the file (${totalLines} lines).` }
           : {}),
       });
@@ -642,39 +722,164 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
   );
 
   server.registerTool(
+    'list_remote_dir',
+    {
+      description: 'List one remote directory level.',
+      inputSchema: {
+        alias: z.string().min(1).describe('Exact connection alias'),
+        path: z.string().min(1).optional().describe('Directory (default ".")'),
+        maxEntries: z.number().int().min(1).max(MAX_LIST_ENTRIES).optional().describe('Max entries (default 200)'),
+        all: z.boolean().optional().describe('Include hidden entries (default true)'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ alias, path: remotePath, maxEntries, all }) => {
+      if (!policy.isAliasAllowed(alias)) {
+        return aliasDenial(policy, alias);
+      }
+      const connection = getConnectionByAlias(alias);
+      if (!connection) {
+        return aliasNotFound(policy, alias);
+      }
+
+      const dirPath = remotePath ?? '.';
+      const maximum = maxEntries ?? DEFAULT_LIST_ENTRIES;
+      const sentinel = newSentinel();
+      // Globs are expanded by the remote shell (never by `ls`), so names with
+      // spaces, tabs, or newlines stay single operands. Hidden entries use the
+      // standard `.[!.]*`/`..?*` pair; zsh needs null_glob or an empty match
+      // aborts the script, while other shells leave the pattern literal and the
+      // `-e`/`-L` guard skips it.
+      const globs = all === false
+        ? '"$__sshya_p"/*'
+        : '"$__sshya_p"/* "$__sshya_p"/.[!.]* "$__sshya_p"/..?*';
+      const command = [
+        `__sshya_p=${remoteOperand(dirPath)}`,
+        `if [ ! -e "$__sshya_p" ]; then printf '${sentinel}\\nkind\\nnot_found\\n'; exit 0; fi`,
+        `if [ ! -d "$__sshya_p" ]; then printf '${sentinel}\\nkind\\nnot_a_directory\\n'; exit 0; fi`,
+        `if [ ! -r "$__sshya_p" ] || [ ! -x "$__sshya_p" ]; then printf '${sentinel}\\nkind\\npermission_denied\\n'; exit 0; fi`,
+        '[ -n "${ZSH_VERSION:-}" ] && setopt null_glob 2>/dev/null',
+        `__sshya_limit=${maximum + 1}`,
+        '__sshya_n=0',
+        `for __sshya_f in ${globs}; do`,
+        'if [ ! -e "$__sshya_f" ] && [ ! -L "$__sshya_f" ]; then continue; fi',
+        // One stat per entry; fields are split with parameter expansion so this
+        // works under zsh too. NUL-separated fields keep any file name/readlink
+        // target intact, including tabs and newlines.
+        '__sshya_s=$(stat -c \'%s %Y %a\' "$__sshya_f" 2>/dev/null || stat -f \'%z %m %Lp\' "$__sshya_f" 2>/dev/null) || __sshya_s=',
+        '__sshya_rest=${__sshya_s#* }',
+        '__sshya_sz=${__sshya_s%% *}',
+        '__sshya_mt=${__sshya_rest%% *}',
+        '__sshya_mode=${__sshya_rest#* }',
+        'if [ -L "$__sshya_f" ]; then __sshya_t=symlink; __sshya_tg=$(readlink "$__sshya_f" 2>/dev/null); elif [ -d "$__sshya_f" ]; then __sshya_t=dir; __sshya_tg=; elif [ -f "$__sshya_f" ]; then __sshya_t=file; __sshya_tg=; else __sshya_t=other; __sshya_tg=; fi',
+        'printf \'%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000\' "${__sshya_f##*/}" "$__sshya_t" "${__sshya_sz:--1}" "${__sshya_mt:--1}" "$__sshya_mode" "$__sshya_tg"',
+        '__sshya_n=$((__sshya_n + 1))',
+        '[ "$__sshya_n" -ge "$__sshya_limit" ] && break',
+        'done',
+        'exit 0',
+      ].join('\n');
+
+      const result = await runRemote(connection, command, {
+        maxOutputBytes: 512 * 1024,
+      });
+
+      const tag = parseTaggedOutput(result.stdout, sentinel);
+      if (tag.tag === 'kind') {
+        return kindFailure(tag.value ?? 'unknown', dirPath);
+      }
+      if (!result.ok) {
+        return resultFailure(result);
+      }
+
+      const fields = result.stdout.split('\0');
+      // A capped stdout keeps the head and appends a truncation marker; drop
+      // everything from the marker on so a partial record cannot become an
+      // entry with the marker as its symlink target.
+      const markerIndex = fields.findIndex(field => field.includes('[sshya] truncated:'));
+      if (markerIndex >= 0) {
+        fields.length = markerIndex;
+      }
+      if (fields[fields.length - 1] === '') {
+        fields.pop();
+      }
+      const entries: Array<{
+        name: string;
+        type: string;
+        size?: number;
+        mtime?: number;
+        mode?: string;
+        target?: string;
+      }> = [];
+      for (let index = 0; index + 5 < fields.length; index += 6) {
+        const [name, type, size, mtime, mode, target] = fields.slice(index, index + 6) as [
+          string, string, string, string, string, string,
+        ];
+        const sizeNumber = Number(size);
+        const mtimeNumber = Number(mtime);
+        const entry: (typeof entries)[number] = {
+          name,
+          type: ['file', 'dir', 'symlink', 'other'].includes(type) ? type : 'other',
+          ...(Number.isFinite(sizeNumber) && sizeNumber >= 0 ? { size: sizeNumber } : {}),
+          ...(Number.isFinite(mtimeNumber) && mtimeNumber > 0 ? { mtime: mtimeNumber } : {}),
+          ...(mode ? { mode } : {}),
+          ...(type === 'symlink' && target !== undefined ? { target } : {}),
+        };
+        entries.push(entry);
+      }
+      entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+      const truncated = result.stdoutTruncated || entries.length > maximum;
+
+      return ok({
+        ok: true,
+        path: dirPath,
+        entries: entries.slice(0, maximum),
+        truncated,
+      });
+    },
+  );
+
+  server.registerTool(
     'grep_remote',
     {
-      title: 'Search remote files',
-      description: 'grep remote files; returns compact file:line:text matches.',
+      description: 'grep remote files; returns file:line:text.',
       inputSchema: {
         alias: z.string().min(1).describe('Exact connection alias'),
         pattern: z.string().min(1).describe('Pattern to search for'),
         path: z.string().min(1).optional().describe('File or directory (default ".")'),
         glob: z.string().min(1).optional().describe('File name glob, e.g. *.conf'),
+        exclude: z.array(z.string().min(1)).max(50).optional().describe('Names to skip'),
         maxMatches: z.number().int().min(1).max(1000).optional().describe('Max matches (default 50)'),
         ignoreCase: z.boolean().optional().describe('Case-insensitive search'),
         fixed: z.boolean().optional().describe('Literal string, not regex'),
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ alias, pattern, path: searchPath, glob, maxMatches, ignoreCase, fixed }) => {
+    async ({ alias, pattern, path: searchPath, glob, exclude, maxMatches, ignoreCase, fixed }) => {
       if (!policy.isAliasAllowed(alias)) {
         return aliasDenial(policy, alias);
       }
       const connection = getConnectionByAlias(alias);
       if (!connection) {
-        return failResult(`Alias not found: ${alias}`);
+        return aliasNotFound(policy, alias);
       }
 
       const maximum = maxMatches ?? 50;
       const patternArg = quoteShellArg(pattern);
       const grepFlags = `-Hn${fixed ? 'F' : 'E'}${ignoreCase ? 'i' : ''}`;
-      // BusyBox grep has no `--include`, so a glob goes through `find`; plain
-      // recursion keeps the cheaper single `grep -rn`. `-H` keeps the file name
-      // for a single-file search path.
-      const command = glob
-        ? `find ${remoteOperand(searchPath ?? '.')} -type f -name ${quoteShellArg(glob)} -exec grep ${grepFlags} -e ${patternArg} {} +`
-        : `grep -Hrn${fixed ? 'F' : 'E'}${ignoreCase ? 'i' : ''} -e ${patternArg} ${remoteOperand(searchPath ?? '.')}`;
+      const excludes = exclude ?? DEFAULT_GREP_EXCLUDES;
+      // BusyBox grep has no `--include`, so both a glob and an exclusion list
+      // go through `find`; `-H` follows symlinks given on the command line (a
+      // symlinked file or directory operand), while symlinks found inside the
+      // tree are still skipped, like `grep -r`. `-I` skips binary files; older
+      // BusyBox may not accept it, so probe once and fall back to no flag.
+      const excludeExpr = excludes.length > 0
+        ? `\\( ${excludes.map(name => `-name ${quoteShellArg(name)}`).join(' -o ')} \\) -prune -o `
+        : '';
+      const command = [
+        '__sshya_I=',
+        "if printf 'x\\n' | grep -I -e x >/dev/null 2>&1; then __sshya_I=I; fi",
+        `find -H ${remoteOperand(searchPath ?? '.')} ${excludeExpr}-type f${glob ? ` -name ${quoteShellArg(glob)}` : ''} -exec grep "${grepFlags}$__sshya_I" -e ${patternArg} {} +`,
+      ].join('\n');
 
       const result = await runRemote(connection, command, {
         maxOutputBytes: 256 * 1024,
@@ -686,12 +891,11 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       if (!result.ok && SSH_LAYER_ERROR_KINDS.has(result.errorKind ?? '')) {
         return resultFailure(result);
       }
-      // grep exits 1 for "no matches" (and `find` exits 0 when no file matches),
-      // which is a successful search.
-      if (result.exitCode === 1 && stderrText.length === 0) {
-        return ok({ ok: true, matches: [], truncated: false });
-      }
-      if (!result.ok) {
+      // `find` turns an `-exec` grep exit 1 into its own exit 1, so exit 1 with
+      // no stderr means "a batch had no match"; stdout may still hold matches
+      // from the other batches. An empty stdout is a successful empty search.
+      const benignExit = result.exitCode === 1 && stderrText.length === 0;
+      if (!result.ok && !benignExit) {
         if (/No such file|does not exist/i.test(stderrText)) {
           return failResult(
             `Search path not found: ${searchPath ?? '.'}`,
@@ -699,11 +903,11 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
             'Relative paths resolve from the connection remote_path.',
           );
         }
-        if (/invalid|unmatched|repetition|bracket|trailing backslash/i.test(stderrText)) {
+        if (/unmatched|invalid|bad regex|repetition|bracket|trailing backslash/i.test(stderrText)) {
           return failResult(
             firstLine(stderrText) || 'grep failed.',
             'invalid_pattern',
-            GREP_HINT,
+            GREP_INVALID_PATTERN_HINT,
           );
         }
         return failResult(
@@ -730,11 +934,10 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
   server.registerTool(
     'stat_remote',
     {
-      title: 'Stat remote paths',
-      description: 'Size, mode, mtime, and type for remote paths (missing paths: type "missing").',
+      description: 'Size, mode, mtime, and type of remote paths.',
       inputSchema: {
         alias: z.string().min(1).describe('Exact connection alias'),
-        paths: z.array(z.string().min(1)).min(1).max(50).describe('Remote paths (relative to remotePath)'),
+        paths: z.array(z.string().min(1)).min(1).max(50).describe('Remote paths'),
       },
       annotations: { readOnlyHint: true },
     },
@@ -744,7 +947,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       }
       const connection = getConnectionByAlias(alias);
       if (!connection) {
-        return failResult(`Alias not found: ${alias}`);
+        return aliasNotFound(policy, alias);
       }
 
       const command = [
@@ -808,18 +1011,23 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
   server.registerTool(
     'replace_in_remote_file',
     {
-      title: 'Replace text in a remote file',
-      description: 'Replace exact text in a remote file atomically; fails on match_count or conflict. Returns a diff.',
+      description: 'Replace exact text in a remote file atomically.',
       inputSchema: {
         alias: z.string().min(1).describe('Exact connection alias'),
-        path: z.string().min(1).describe('Remote path (relative to remotePath)'),
-        oldText: z.string().min(1).max(1024 * 1024).describe('Exact text to replace (not a regex)'),
-        newText: z.string().max(2 * 1024 * 1024).describe('Replacement text (may be empty)'),
+        path: z.string().min(1).describe('Remote path'),
+        oldText: z.string().min(1).max(1024 * 1024).optional().describe('Exact text to replace'),
+        newText: z.string().max(2 * 1024 * 1024).optional().describe('Replacement text (may be empty)'),
         expectedCount: z.number().int().min(1).max(10_000).optional().describe('Required occurrences (default 1)'),
+        edits: z.array(z.object({
+          oldText: z.string().min(1).max(1024 * 1024),
+          newText: z.string().max(2 * 1024 * 1024),
+          expectedCount: z.number().int().min(1).max(10_000).optional(),
+        })).min(1).max(20).optional().describe('Ordered edits'),
+        dryRun: z.boolean().optional().describe('Diff only, no write'),
       },
       annotations: { destructiveHint: true },
     },
-    async ({ alias, path: remotePath, oldText, newText, expectedCount }) => {
+    async ({ alias, path: remotePath, oldText, newText, expectedCount, edits, dryRun }) => {
       if (!policy.isAliasAllowed(alias)) {
         return aliasDenial(policy, alias);
       }
@@ -828,13 +1036,31 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       }
       const connection = getConnectionByAlias(alias);
       if (!connection) {
-        return failResult(`Alias not found: ${alias}`);
+        return aliasNotFound(policy, alias);
       }
       if (connection.readonly === true) {
         return readonlyConnectionDenial(alias, 'replace_in_remote_file calls');
       }
 
-      const expected = expectedCount ?? 1;
+      // `edits` and `oldText`/`newText` are two spellings of the same request;
+      // accepting both would make the order ambiguous.
+      const hasPair = oldText !== undefined || newText !== undefined;
+      if (edits !== undefined && hasPair) {
+        return failResult(
+          'Pass either edits or oldText/newText, not both.',
+          'invalid_input',
+          'Use edits for ordered replacements or oldText/newText for one replacement.',
+        );
+      }
+      if (edits === undefined && (oldText === undefined || newText === undefined)) {
+        return failResult(
+          'Pass oldText and newText, or a non-empty edits array.',
+          'invalid_input',
+          'Use edits for ordered replacements or oldText/newText for one replacement.',
+        );
+      }
+      const editList = edits ?? [{ oldText: oldText!, newText: newText!, expectedCount }];
+
       const sentinel = newSentinel();
       const target = remoteOperand(remotePath);
       const readCommand = [
@@ -909,50 +1135,65 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         return kindFailure('not_utf8', remotePath);
       }
 
-      const occurrences: number[] = [];
-      let cursor = 0;
-      while (cursor <= content.length) {
-        const index = content.indexOf(oldText, cursor);
-        if (index < 0) {
-          break;
+      // Apply the edits in order, each against the result of the previous one.
+      // Every count is checked before anything is written, so a mismatch leaves
+      // the remote file untouched.
+      let updated = content;
+      let replacements = 0;
+      for (let editIndex = 0; editIndex < editList.length; editIndex += 1) {
+        const edit = editList[editIndex]!;
+        const occurrences: number[] = [];
+        let cursor = 0;
+        while (cursor <= updated.length) {
+          const index = updated.indexOf(edit.oldText, cursor);
+          if (index < 0) {
+            break;
+          }
+          occurrences.push(index);
+          cursor = index + edit.oldText.length;
         }
-        occurrences.push(index);
-        cursor = index + oldText.length;
+
+        const expected = edit.expectedCount ?? 1;
+        if (occurrences.length !== expected) {
+          const matchLines = occurrences
+            .slice(0, 20)
+            .map(index => lineNumberAt(updated, index));
+          return ok(
+            {
+              ok: false,
+              path: remotePath,
+              error: `Edit ${editIndex + 1}: oldText occurs ${occurrences.length} time(s) but expectedCount is ${expected}; nothing was written.`,
+              errorKind: 'match_count',
+              editIndex,
+              actualCount: occurrences.length,
+              expectedCount: expected,
+              matchLines,
+              ...(occurrences.length > matchLines.length
+                ? { matchLinesTruncated: true }
+                : {}),
+              hint: 'Re-read the file with read_remote_file and adjust the edit or expectedCount.',
+            },
+            true,
+          );
+        }
+
+        if (edit.oldText !== edit.newText) {
+          updated = updated.split(edit.oldText).join(edit.newText);
+          replacements += occurrences.length;
+        }
       }
 
-      if (occurrences.length !== expected) {
-        const matchLines = occurrences
-          .slice(0, 20)
-          .map(index => lineNumberAt(content, index));
-        return ok(
-          {
-            ok: false,
-            path: remotePath,
-            error: `oldText occurs ${occurrences.length} time(s) but expectedCount is ${expected}; nothing was written.`,
-            errorKind: 'match_count',
-            actualCount: occurrences.length,
-            expectedCount: expected,
-            matchLines,
-            ...(occurrences.length > matchLines.length
-              ? { matchLinesTruncated: true }
-              : {}),
-            hint: 'Re-read the file with read_remote_file and adjust oldText or expectedCount.',
-          },
-          true,
-        );
-      }
-
-      if (oldText === newText) {
+      if (updated === content) {
         return ok({
           ok: true,
           path: remotePath,
           replacements: 0,
           diff: '',
-          hint: 'oldText and newText are identical; nothing was written.',
+          ...(dryRun === true ? { dryRun: true } : {}),
+          hint: 'The edits do not change the file; nothing was written.',
         });
       }
 
-      const updated = content.split(oldText).join(newText);
       const diff = buildEditDiff(content, updated);
       const updatedBytes = Buffer.byteLength(updated, 'utf8');
       if (updatedBytes > MAX_EDIT_FILE_BYTES) {
@@ -961,6 +1202,15 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
           'file_too_large',
           'Write the file with write_remote_file or edit it on the host with run_command.',
         );
+      }
+      if (dryRun === true) {
+        return ok({
+          ok: true,
+          path: remotePath,
+          replacements,
+          diff,
+          dryRun: true,
+        });
       }
       const owner = uid !== undefined && gid !== undefined
         ? `chown ${quoteShellArg(`${uid}:${gid}`)} "$__sshya_tmp" 2>/dev/null || true`
@@ -977,6 +1227,9 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         `if [ -e "$__sshya_p" ] && [ ! -f "$__sshya_p" ]; then printf '${sentinel}\\nerr\\nnot_a_regular_file\\n'; exit 0; fi`,
         ...atomicTempLines(tempSuffix()),
         'rm -f "$__sshya_tmp"',
+        // Keep the temp copy private while it is being written; the original
+        // mode is restored below (a new file would otherwise be 0644).
+        'umask 077',
         ...checksumLines('__sshya_p'),
         `if [ -z "$__sshya_ck" ]; then printf '${sentinel}\\nerr\\nmissing_tool\\n'; exit 0; fi`,
         `if [ "$__sshya_ck" != ${quoteShellArg(checksum)} ]; then printf '${sentinel}\\nerr\\nconflict\\n'; exit 0; fi`,
@@ -1019,7 +1272,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       return ok({
         ok: true,
         path: remotePath,
-        replacements: occurrences.length,
+        replacements,
         diff,
         bytesWritten: updatedBytes,
         ...(mode !== undefined ? { mode } : {}),

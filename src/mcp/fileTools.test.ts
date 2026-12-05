@@ -29,6 +29,25 @@ type ReadResult = {
   endLine: number;
   totalLines: number;
   truncated: boolean;
+  hasMore?: boolean;
+  nextOffset?: number;
+  hint?: string;
+};
+
+type ListEntry = {
+  name: string;
+  type: string;
+  size?: number;
+  mtime?: number;
+  mode?: string;
+  target?: string;
+};
+
+type ListResult = {
+  ok: boolean;
+  path: string;
+  entries: ListEntry[];
+  truncated: boolean;
 };
 
 type ReplaceResult = {
@@ -366,6 +385,261 @@ describe('read_remote_file', () => {
       fs.chmodSync(file, 0o644);
     }
   });
+
+  test('supports tail and reports hasMore/nextOffset for ranges', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(
+      path.join(dir, 'app.conf'),
+      Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join('\n') + '\n',
+    );
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const tail = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        tail: 3,
+      });
+      expect(tail.isError).toBe(false);
+      expect(tail.data).toMatchObject({
+        ok: true,
+        startLine: 8,
+        endLine: 10,
+        totalLines: 10,
+        truncated: false,
+        hasMore: false,
+      });
+      expect(tail.data.content).toBe('   8\tline 8\n   9\tline 9\n  10\tline 10\n');
+      expect(tail.data.nextOffset).toBeUndefined();
+
+      const more = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        offset: 3,
+        limit: 4,
+      });
+      expect(more.data).toMatchObject({ endLine: 6, hasMore: true, nextOffset: 7, truncated: true });
+
+      const end = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        offset: 8,
+      });
+      expect(end.data).toMatchObject({ endLine: 10, hasMore: false, truncated: false });
+      expect(end.data.nextOffset).toBeUndefined();
+
+      const short = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        tail: 50,
+      });
+      expect(short.data).toMatchObject({ startLine: 1, endLine: 10, hasMore: false });
+      expect(short.data.content.split('\n')).toHaveLength(11);
+    });
+  });
+
+  test('keeps the byte cap at the end of a tail and rejects offset+tail', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(
+      path.join(dir, 'big.log'),
+      Array.from({ length: 40 }, (_, index) => `line ${index + 1} ${'x'.repeat(40)}`).join('\n') + '\n',
+    );
+    fs.writeFileSync(path.join(dir, 'empty.txt'), '');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const tail = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'big.log',
+        tail: 40,
+        maxBytes: 200,
+        lineNumbers: false,
+      });
+      expect(tail.isError).toBe(false);
+      expect(tail.data.truncated).toBe(true);
+      expect(tail.data.endLine).toBe(40);
+      expect(tail.data.hasMore).toBe(false);
+      // The cap keeps the newest bytes, so the content ends at EOF.
+      expect(tail.data.content.endsWith('line 40 ' + 'x'.repeat(40) + '\n')).toBe(true);
+      expect(tail.data.content.startsWith('line 40')).toBe(false);
+      expect(Buffer.byteLength(tail.data.content, 'utf8')).toBeLessThanOrEqual(200);
+
+      const both = await callJson<ToolError>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'big.log',
+        offset: 2,
+        tail: 2,
+      });
+      expect(both.isError).toBe(true);
+      expect(both.data.errorKind).toBe('invalid_input');
+
+      const empty = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'empty.txt',
+      });
+      expect(empty.data).toMatchObject({ totalLines: 0, endLine: 0, hasMore: false });
+      expect(empty.data.hint).toBeUndefined();
+    });
+  });
+
+  test('never splits a multibyte character when a tail is byte-capped', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const line = '€'.repeat(50);
+    fs.writeFileSync(
+      path.join(dir, 'utf8.log'),
+      Array.from({ length: 10 }, () => line).join('\n') + '\n',
+    );
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'utf8.log',
+        tail: 10,
+        maxBytes: 200,
+        lineNumbers: false,
+      });
+      expect(result.isError).toBe(false);
+      expect(result.data.truncated).toBe(true);
+      expect(result.data.content).not.toContain('\uFFFD');
+      expect(Buffer.byteLength(result.data.content, 'utf8')).toBeLessThanOrEqual(200);
+      for (const returned of result.data.content.split('\n')) {
+        expect(returned === '' || returned === line).toBe(true);
+      }
+      expect(result.data.content.endsWith(`${line}\n`)).toBe(true);
+    });
+  });
+});
+
+describe('list_remote_dir', () => {
+  test('lists files, dirs, symlinks, and hidden entries with metadata', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'app.conf'), 'server {\n}\n');
+    fs.chmodSync(path.join(dir, 'app.conf'), 0o640);
+    fs.mkdirSync(path.join(dir, 'conf.d'));
+    fs.symlinkSync('app.conf', path.join(dir, 'link.conf'));
+    fs.writeFileSync(path.join(dir, '.env'), 'SECRET=1\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ListResult>(client, 'list_remote_dir', { alias: 'web' });
+
+      expect(result.isError).toBe(false);
+      expect(result.data).toMatchObject({ ok: true, path: '.', truncated: false });
+      const byName = new Map(result.data.entries.map(entry => [entry.name, entry]));
+      expect([...byName.keys()].sort()).toEqual(['.env', 'app.conf', 'conf.d', 'link.conf']);
+
+      const file = byName.get('app.conf');
+      expect(file).toMatchObject({ type: 'file', size: 11, mode: '640' });
+      expect(file?.mtime).toBeGreaterThan(0);
+
+      expect(byName.get('conf.d')).toMatchObject({ type: 'dir' });
+      expect(byName.get('.env')).toMatchObject({ type: 'file' });
+      expect(byName.get('link.conf')).toMatchObject({ type: 'symlink', target: 'app.conf' });
+    });
+  });
+
+  test('handles names with spaces, tabs, and newlines', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const weird = 'tab\there\nnew file.conf';
+    fs.writeFileSync(path.join(dir, weird), 'x');
+    fs.writeFileSync(path.join(dir, 'plain name.conf'), 'yy');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ListResult>(client, 'list_remote_dir', { alias: 'web' });
+      expect(result.isError).toBe(false);
+      expect(result.data.entries.map(entry => [entry.name, entry.type, entry.size])).toEqual([
+        ['plain name.conf', 'file', 2],
+        [weird, 'file', 1],
+      ]);
+    });
+  });
+
+  test('honors all:false, maxEntries, and an explicit path', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.mkdirSync(path.join(dir, 'sub'));
+    fs.writeFileSync(path.join(dir, 'a.conf'), 'a');
+    fs.writeFileSync(path.join(dir, 'b.conf'), 'b');
+    fs.writeFileSync(path.join(dir, '.hidden'), 'h');
+    fs.writeFileSync(path.join(dir, 'sub', 'deep.conf'), 'd');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const visible = await callJson<ListResult>(client, 'list_remote_dir', {
+        alias: 'web',
+        all: false,
+      });
+      expect(visible.data.entries.map(entry => entry.name).sort()).toEqual(['a.conf', 'b.conf', 'sub']);
+
+      const capped = await callJson<ListResult>(client, 'list_remote_dir', {
+        alias: 'web',
+        maxEntries: 2,
+      });
+      expect(capped.data.entries).toHaveLength(2);
+      expect(capped.data.truncated).toBe(true);
+
+      const nested = await callJson<ListResult>(client, 'list_remote_dir', {
+        alias: 'web',
+        path: 'sub',
+      });
+      expect(nested.data).toMatchObject({ path: 'sub', truncated: false });
+      // Not recursive: only the directory itself, not its children.
+      expect(nested.data.entries.map(entry => entry.name)).toEqual(['deep.conf']);
+
+      const empty = await callJson<ListResult>(client, 'list_remote_dir', {
+        alias: 'web',
+        path: 'sub',
+        maxEntries: 100,
+      });
+      expect(empty.data.entries).toHaveLength(1);
+    });
+  });
+
+  test('reports missing paths and non-directories', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'file.conf'), 'x');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const missing = await callJson<ToolError>(client, 'list_remote_dir', {
+        alias: 'web',
+        path: 'nope',
+      });
+      expect(missing.isError).toBe(true);
+      expect(missing.data.errorKind).toBe('not_found');
+
+      const file = await callJson<ToolError>(client, 'list_remote_dir', {
+        alias: 'web',
+        path: 'file.conf',
+      });
+      expect(file.isError).toBe(true);
+      expect(file.data.errorKind).toBe('not_a_directory');
+      expect(file.data.hint).toContain('directory');
+    });
+  });
+
+  test('is available in read-only mode', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'ro.conf'), 'x');
+    seed('web', dir);
+
+    await withServer({ readOnly: true }, async (client) => {
+      const names = await toolNames(client);
+      expect(names).toContain('list_remote_dir');
+      const result = await callJson<ListResult>(client, 'list_remote_dir', { alias: 'web' });
+      expect(result.isError).toBe(false);
+      expect(result.data.entries.map(entry => entry.name)).toEqual(['ro.conf']);
+    });
+  });
 });
 
 describe('replace_in_remote_file', () => {
@@ -642,6 +916,120 @@ describe('replace_in_remote_file', () => {
     });
   });
 
+  test('applies edits[] sequentially and totals replacements', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, 'multi.conf');
+    fs.writeFileSync(file, 'alpha=one\nbeta=one\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'multi.conf',
+        edits: [
+          { oldText: 'one', newText: 'two', expectedCount: 2 },
+          { oldText: 'alpha=two', newText: 'alpha=three' },
+        ],
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.data.replacements).toBe(3);
+      expect(result.data.diff).toContain('-alpha=one');
+      expect(result.data.diff).toContain('+alpha=three');
+      // The second edit only matches after the first one ran.
+      expect(fs.readFileSync(file, 'utf8')).toBe('alpha=three\nbeta=two\n');
+    });
+  });
+
+  test('fails a multi-edit with editIndex and leaves the file untouched', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, 'ordered.conf');
+    fs.writeFileSync(file, 'a\nb\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ToolError & { editIndex: number; actualCount: number; expectedCount: number }>(
+        client,
+        'replace_in_remote_file',
+        {
+          alias: 'web',
+          path: 'ordered.conf',
+          edits: [
+            { oldText: 'a', newText: 'A' },
+            { oldText: 'b', newText: 'B', expectedCount: 2 },
+          ],
+        },
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.data.errorKind).toBe('match_count');
+      expect(result.data.editIndex).toBe(1);
+      expect(result.data.actualCount).toBe(1);
+      expect(result.data.expectedCount).toBe(2);
+      expect(fs.readFileSync(file, 'utf8')).toBe('a\nb\n');
+    });
+  });
+
+  test('requires exactly one of edits[] or oldText/newText', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'choice.conf'), 'x\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const both = await callJson<ToolError>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'choice.conf',
+        oldText: 'x',
+        newText: 'y',
+        edits: [{ oldText: 'x', newText: 'z' }],
+      });
+      expect(both.isError).toBe(true);
+      expect(both.data.errorKind).toBe('invalid_input');
+
+      const neither = await callJson<ToolError>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'choice.conf',
+      });
+      expect(neither.isError).toBe(true);
+      expect(neither.data.errorKind).toBe('invalid_input');
+      expect(fs.readFileSync(path.join(dir, 'choice.conf'), 'utf8')).toBe('x\n');
+    });
+  });
+
+  test('dryRun returns the diff and counts without writing', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, 'dry.conf');
+    fs.writeFileSync(file, 'port 80\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const preview = await callJson<ReplaceResult & { dryRun?: boolean }>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'dry.conf',
+        oldText: 'port 80',
+        newText: 'port 8080',
+        dryRun: true,
+      });
+      expect(preview.isError).toBe(false);
+      expect(preview.data).toMatchObject({ ok: true, replacements: 1, dryRun: true });
+      expect(preview.data.diff).toContain('+port 8080');
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 80\n');
+
+      const applied = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'dry.conf',
+        oldText: 'port 80',
+        newText: 'port 8080',
+      });
+      expect(applied.isError).toBe(false);
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 8080\n');
+    });
+  });
+
   test('refuses readonly connections', async () => {
     useLocalShell();
     const dir = workDir();
@@ -829,6 +1217,75 @@ describe('grep_remote', () => {
       expect(insensitive.data.matches).toEqual(['patterns.txt:3:NEEDLE']);
     });
   });
+
+  test('skips .git and node_modules by default and accepts custom excludes', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'app.conf'), 'needle app\n');
+    fs.mkdirSync(path.join(dir, '.git'));
+    fs.writeFileSync(path.join(dir, '.git', 'config'), 'needle git\n');
+    fs.mkdirSync(path.join(dir, 'node_modules'));
+    fs.writeFileSync(path.join(dir, 'node_modules', 'pkg.js'), 'needle module\n');
+    fs.mkdirSync(path.join(dir, 'vendor'));
+    fs.writeFileSync(path.join(dir, 'vendor', 'lib.php'), 'needle vendor\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const defaults = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+      });
+      expect(defaults.data.matches.sort()).toEqual(['app.conf:1:needle app', 'vendor/lib.php:1:needle vendor']);
+
+      const custom = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+        exclude: ['vendor', '.git'],
+      });
+      expect(custom.data.matches.sort()).toEqual(['app.conf:1:needle app', 'node_modules/pkg.js:1:needle module']);
+
+      const none = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+        exclude: [],
+      });
+      expect(none.data.matches).toHaveLength(4);
+    });
+  });
+
+  test('follows a symlinked file operand, skips binaries, and hints on bad regexes', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'real.conf'), 'needle real\n');
+    fs.symlinkSync('real.conf', path.join(dir, 'linked.conf'));
+    fs.writeFileSync(path.join(dir, 'blob.bin'), Buffer.from('needle\0binary\n', 'utf8'));
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      // find -H follows symlinks given on the command line, matching grep -r.
+      const linked = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+        path: 'linked.conf',
+      });
+      expect(linked.isError).toBe(false);
+      expect(linked.data.matches).toEqual(['linked.conf:1:needle real']);
+
+      const binary = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+      });
+      expect(binary.data.matches.sort()).toEqual(['real.conf:1:needle real']);
+
+      const invalid = await callJson<ToolError>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: '(',
+      });
+      expect(invalid.isError).toBe(true);
+      expect(invalid.data.errorKind).toBe('invalid_pattern');
+      expect(invalid.data.hint).toContain('fixed: true');
+    });
+  });
 });
 
 describe('stat_remote', () => {
@@ -899,6 +1356,54 @@ describe('atomic write_remote_file', () => {
     // The temp path is derived from the resolved target at runtime so a
     // symlink pointing at another filesystem still gets a same-directory rename.
     expect(firstCommand).toContain('__sshya_tmp=$__sshya_dir/.$__sshya_base.sshya-tmp.');
+  });
+
+  test('creates the temp file under umask 077 before writing', () => {
+    const command = buildAtomicWriteCommand({ target: '/srv/.env' });
+    const umaskIndex = command.indexOf('umask 077');
+    const writeIndex = command.indexOf('cat > "$__sshya_tmp"');
+    expect(umaskIndex).toBeGreaterThan(0);
+    expect(writeIndex).toBeGreaterThan(0);
+    expect(umaskIndex).toBeLessThan(writeIndex);
+  });
+
+  test('creates a new atomic file private (0600)', async () => {
+    useLocalShell();
+    const dir = workDir();
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ ok: boolean }>(client, 'write_remote_file', {
+        alias: 'web',
+        path: '.env',
+        content: 'SECRET=1\n',
+        atomic: true,
+      });
+
+      expect(result.isError).toBe(false);
+      expect(fs.statSync(path.join(dir, '.env')).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  test('keeps a 0600 file at 0600 across an atomic edit', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, '.env');
+    fs.writeFileSync(file, 'SECRET=1\n');
+    fs.chmodSync(file, 0o600);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: '.env',
+        oldText: '1',
+        newText: '2',
+      });
+      expect(result.isError).toBe(false);
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(file, 'utf8')).toBe('SECRET=2\n');
+    });
   });
 
   test('reads mode, uid, and gid with a single stat invocation', () => {
@@ -1071,6 +1576,21 @@ describe('remote shell portability', () => {
       });
       expect(grep.isError).toBe(false);
       expect(grep.data.matches).toEqual(['sub/deep.conf:1:needle deep']);
+
+      const listed = await callJson<ListResult>(client, 'list_remote_dir', { alias: 'web' });
+      expect(listed.isError).toBe(false);
+      expect(listed.data.entries.map(entry => [entry.name, entry.type]).sort()).toEqual([
+        ['app.conf', 'file'],
+        ['sub', 'dir'],
+      ]);
+
+      const tail = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        tail: 1,
+      });
+      expect(tail.isError).toBe(false);
+      expect(tail.data).toMatchObject({ startLine: 1, endLine: 1, content: '   1\tport 9090\n' });
     });
   });
 
@@ -1102,6 +1622,33 @@ describe('remote shell portability', () => {
       });
       expect(written.isError).toBe(false);
       expect(fs.readFileSync(file, 'utf8')).toBe('port 9090\n');
+
+      const listed = await callJson<ListResult>(client, 'list_remote_dir', { alias: 'web' });
+      expect(listed.isError).toBe(false);
+      expect(listed.data.entries.map(entry => [entry.name, entry.type])).toEqual([
+        ['busybox.conf', 'file'],
+      ]);
+      expect(listed.data.entries[0]?.mode).toMatch(/^[0-7]+$/);
+
+      const tail = await callJson<ReadResult>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'busybox.conf',
+        tail: 1,
+      });
+      expect(tail.isError).toBe(false);
+      expect(tail.data.content).toBe('   1\tport 9090\n');
+
+      const edited = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'busybox.conf',
+        edits: [
+          { oldText: 'port 9090', newText: 'port 9091' },
+          { oldText: 'port 9091', newText: 'port 9092' },
+        ],
+      });
+      expect(edited.isError).toBe(false);
+      expect(edited.data.replacements).toBe(2);
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 9092\n');
     });
   });
 });
@@ -1117,6 +1664,7 @@ describe('file tool policy', () => {
     await withServer({ aliases: ['web'] }, async (client) => {
       const calls: Array<[string, Record<string, unknown>]> = [
         ['read_remote_file', { alias: 'db', path: 'x.conf' }],
+        ['list_remote_dir', { alias: 'db', path: '.' }],
         ['replace_in_remote_file', { alias: 'db', path: 'x.conf', oldText: 'x', newText: 'y' }],
         ['grep_remote', { alias: 'db', pattern: 'x' }],
         ['stat_remote', { alias: 'db', paths: ['x.conf'] }],
@@ -1126,6 +1674,30 @@ describe('file tool policy', () => {
         const result = await callJson<ToolError>(client, name, args);
         expect({ name, isError: result.isError }).toEqual({ name, isError: true });
         expect({ name, errorKind: result.data.errorKind }).toEqual({ name, errorKind: 'alias_not_allowed' });
+      }
+    });
+  });
+
+  test('unknown aliases return alias_not_found with suggestions for every file tool', async () => {
+    useLocalShell();
+    seed('web01');
+    seed('db');
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-must-not-run.sh', 'exit 99');
+
+    await withServer({}, async (client) => {
+      const calls: Array<[string, Record<string, unknown>]> = [
+        ['read_remote_file', { alias: 'webb01', path: 'x.conf' }],
+        ['list_remote_dir', { alias: 'webb01', path: '.' }],
+        ['grep_remote', { alias: 'webb01', pattern: 'x' }],
+        ['stat_remote', { alias: 'webb01', paths: ['x.conf'] }],
+        ['replace_in_remote_file', { alias: 'webb01', path: 'x.conf', oldText: 'x', newText: 'y' }],
+      ];
+
+      for (const [name, args] of calls) {
+        const result = await callJson<ToolError & { suggestions?: string[] }>(client, name, args);
+        expect({ name, isError: result.isError }).toEqual({ name, isError: true });
+        expect({ name, errorKind: result.data.errorKind }).toEqual({ name, errorKind: 'alias_not_found' });
+        expect({ name, hasSuggestion: result.data.suggestions?.includes('web01') }).toEqual({ name, hasSuggestion: true });
       }
     });
   });
