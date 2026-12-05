@@ -61,6 +61,7 @@
   - In capture/JSON mode a non-TTY stdin is streamed to the remote command; `--no-stdin` or `</dev/null` forces it off
 - Alias resolution is centralized in `resolveAliasForCommand()` (`src/helpers/selectAlias.ts`): exact matches always win, fuzzy matching only for interactive TTYs outside JSON mode, and failures return up to three suggestions
 - `print [alias]`: Output an interactive SSH command string for scripting/fzf
+- `copy [alias] <source> <destination>`: scp upload/download. Uses the SFTP protocol (`-s` on OpenSSH 8.7-8.9; the default since 9.0), so remote paths are literal and never reach the remote login shell; `~/x` becomes `x` relative to the remote home. Old clients without SFTP reject whitespace and shell metacharacters with `errorKind: 'invalid-path'`. IPv6 hosts are bracketed in the scp target. Non-interactive copies (`--json` or non-TTY stdout) default to a 300 s timeout; `--timeout 0` disables it and invalid values are rejected.
 - `import`/`export`: JSON file or stdin/stdout operations; import has `--strategy ask|skip|overwrite|error`
 - `test [alias]`: Exits non-zero on failure and reports stderr/hint
 - `pool [list|close]`: Inspect or close pooled SSH masters
@@ -124,7 +125,7 @@
 - `src/lib/color.ts`, `src/lib/fuzzy.ts`, and `src/lib/prompts.ts` replace chalk, fuse.js, and inquirer with dependency-free ports. Their `*.test.ts` files compare output against the original libraries (kept in `devDependencies` for that purpose only); keep them in parity when changing behavior, and never import the originals from app code
 - Usage tracking via `lastUsed` timestamps
 - Interactive commands guard on `process.stdin.isTTY`; no-TTY runs fail instead of hanging
-- `run`/`test` default to `BatchMode=yes`, `-T`, and a connect timeout
+- `run`/`test` default to `BatchMode=yes`, `-T`, and a connect timeout. `copy`/`copy_file` default to a 300 s timeout in non-interactive mode (JSON or non-TTY stdout / MCP) and use scp's SFTP protocol (explicit `-s` on 8.7-8.9, default on 9.0+) so remote paths are literal
 - Timeout values are clamped to the `setTimeout` maximum (2^31-1 ms), and `run --timeout` rejects non-numeric/negative values instead of silently disabling the default
 - Timeout exit code is `124`; otherwise SSH's exit code is passed through
 - Always includes `-t` for interactive sessions (required for a proper pseudo-terminal)

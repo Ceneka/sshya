@@ -15,7 +15,7 @@ import {
 } from '../database';
 import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand, quoteRemotePath } from '../helpers/ssh';
 import { findAliasSuggestions } from '../helpers/selectAlias';
-import { executeCopy } from '../connection/copy';
+import { DEFAULT_COPY_TIMEOUT_MS, executeCopy } from '../connection/copy';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { testConnection } from '../connection/test';
 import { loadConnectionSchema } from '../schema';
@@ -767,7 +767,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         download: direction === 'download',
         recursive: recursive === true,
         preserve: preserve === true,
-        timeoutMs,
+        timeoutMs: timeoutMs ?? DEFAULT_COPY_TIMEOUT_MS,
         reuse: reuse !== false,
         hostKeyChecking: acceptNewHostKey === false ? undefined : 'accept-new',
       });

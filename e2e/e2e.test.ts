@@ -762,6 +762,30 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
         expect(fs.readFileSync(path.join(downloadParent, 'tree', 'a.txt'), 'utf8')).toBe('one\n');
         expect(fs.readFileSync(path.join(downloadParent, 'tree', 'sub', 'b.txt'), 'utf8')).toBe('two\n');
       }, 60_000);
+
+      test('keeps spaces, quotes, and command substitution literal in remote names', () => {
+        const base = isolation();
+        const marker = path.join(base.remoteDir, 'injected-by-copy-name');
+        const name = `weird 'name' $(touch ${marker}).txt`;
+        const remotePath = path.join(base.remoteDir, 'copy', name);
+        const localSource = path.join(base.localDir, 'weird-source.txt');
+        const localDownload = path.join(base.localDir, 'weird-download.txt');
+        fs.mkdirSync(path.dirname(remotePath), { recursive: true });
+        fs.writeFileSync(localSource, 'weird-copy\n');
+
+        const upload = runCli(variant, base, ['copy', 'alpha', localSource, remotePath, '--json']);
+        expect(upload.status).toBe(0);
+        expect(parseJson<CopyPayload>(upload, 'copy weird name upload').ok).toBe(true);
+        expect(fs.existsSync(marker)).toBe(false);
+
+        const download = runCli(variant, base, [
+          'copy', '--download', 'alpha', remotePath, localDownload, '--json',
+        ]);
+        expect(download.status).toBe(0);
+        expect(parseJson<CopyPayload>(download, 'copy weird name download').ok).toBe(true);
+        expect(fs.readFileSync(localDownload, 'utf8')).toBe('weird-copy\n');
+        expect(fs.existsSync(marker)).toBe(false);
+      }, 60_000);
     });
 
     describe(`[${variant.name}] doctor`, () => {
