@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -64,8 +65,38 @@ const writeScript = (name: string, body: string): string => {
 };
 
 /** Execute the final ssh argument locally, ignoring all connection flags. */
-const useLocalShell = (): void => {
-  process.env.SSHYA_SSH_BIN = writeScript('ssh-local.sh', 'for last; do :; done; exec sh -c "$last"');
+const useLocalShellWith = (shell: string, envPrefix = ''): void => {
+  process.env.SSHYA_SSH_BIN = writeScript(
+    'ssh-local.sh',
+    `for last; do :; done; ${envPrefix}exec '${shell}' -c "$last"`,
+  );
+};
+
+const useLocalShell = (): void => useLocalShellWith('sh');
+
+const findCommand = (name: string): string | undefined => {
+  const result = spawnSync('sh', ['-c', `command -v ${name}`], { encoding: 'utf8' });
+  const found = result.status === 0 ? result.stdout.trim() : '';
+  return found.length > 0 ? found : undefined;
+};
+
+const makeMkfifo = (target: string): boolean => {
+  const result = spawnSync('mkfifo', [target]);
+  return result.status === 0;
+};
+
+/** A PATH containing only BusyBox applets, so the checksum fallback is used. */
+const busyboxPath = (busybox: string): string => {
+  const dir = path.join(tempDir, `busybox-${counter++}`);
+  fs.mkdirSync(dir);
+  const applets = [
+    'sh', 'cat', 'sed', 'grep', 'find', 'stat', 'md5sum', 'sha256sum', 'sum',
+    'wc', 'od', 'rm', 'mv', 'chmod', 'chown', 'readlink', 'dirname', 'dd', 'tail',
+  ];
+  for (const applet of applets) {
+    fs.symlinkSync(busybox, path.join(dir, applet));
+  }
+  return dir;
 };
 
 const workDir = (): string => fs.mkdtempSync(path.join(tempDir, 'work-'));
@@ -485,6 +516,132 @@ describe('replace_in_remote_file', () => {
     });
   });
 
+  test('edits the file behind a symlink and leaves the link intact', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const target = path.join(dir, 'real.conf');
+    const link = path.join(dir, 'link.conf');
+    fs.writeFileSync(target, 'server {\n  port 80;\n}\n');
+    fs.chmodSync(target, 0o640);
+    fs.symlinkSync(target, link);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'link.conf',
+        oldText: 'port 80',
+        newText: 'port 8080',
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.data).toMatchObject({ ok: true, replacements: 1, mode: '640' });
+      expect(fs.readFileSync(target, 'utf8')).toBe('server {\n  port 8080;\n}\n');
+      // The link must still be a link, still point at the same file, and the
+      // real file keeps its mode.
+      expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(fs.readlinkSync(link)).toBe(target);
+      expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+      expect(fs.readdirSync(dir).filter(name => name.includes('.sshya-tmp'))).toEqual([]);
+    });
+  });
+
+  test('rejects non-UTF-8 files without modifying them', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, 'latin1.conf');
+    const original = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]); // "café\n" in Latin-1
+    fs.writeFileSync(file, original);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ToolError>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'latin1.conf',
+        oldText: 'caf',
+        newText: 'kat',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.data.errorKind).toBe('not_utf8');
+      expect(result.data.hint).toContain('copy_file');
+      expect(fs.readFileSync(file)).toEqual(original);
+    });
+  });
+
+  test('refuses FIFOs instead of blocking until the timeout', async () => {
+    useLocalShell();
+    const dir = workDir();
+    if (!makeMkfifo(path.join(dir, 'pipe'))) {
+      return;
+    }
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const read = await callJson<ToolError>(client, 'read_remote_file', {
+        alias: 'web',
+        path: 'pipe',
+      });
+      expect(read.isError).toBe(true);
+      expect(read.data.errorKind).toBe('not_a_regular_file');
+
+      const replace = await callJson<ToolError>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'pipe',
+        oldText: 'x',
+        newText: 'y',
+      });
+      expect(replace.isError).toBe(true);
+      expect(replace.data.errorKind).toBe('not_a_regular_file');
+    });
+  });
+
+  test('preserves a UTF-8 BOM across an edit', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, 'bom.conf');
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    fs.writeFileSync(file, Buffer.concat([bom, Buffer.from('key=old\n')]));
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'bom.conf',
+        oldText: 'old',
+        newText: 'new',
+      });
+
+      expect(result.isError).toBe(false);
+      expect(fs.readFileSync(file)).toEqual(Buffer.concat([bom, Buffer.from('key=new\n')]));
+    });
+  });
+
+  test('keeps setuid bits by restoring the mode after chown', async () => {
+    if (process.platform !== 'linux') {
+      return;
+    }
+    useLocalShell();
+    const dir = workDir();
+    const file = path.join(dir, 'setuid.conf');
+    fs.writeFileSync(file, 'exec me\n');
+    fs.chmodSync(file, 0o4755);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'setuid.conf',
+        oldText: 'exec',
+        newText: 'run',
+      });
+
+      expect(result.isError).toBe(false);
+      expect(fs.statSync(file).mode & 0o7777).toBe(0o4755);
+      expect(fs.readFileSync(file, 'utf8')).toBe('run me\n');
+    });
+  });
+
   test('refuses readonly connections', async () => {
     useLocalShell();
     const dir = workDir();
@@ -623,6 +780,26 @@ describe('grep_remote', () => {
     });
   });
 
+  test('finds nested files with a glob (works without grep --include)', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.mkdirSync(path.join(dir, 'sub'));
+    fs.writeFileSync(path.join(dir, 'top.conf'), 'needle top\n');
+    fs.writeFileSync(path.join(dir, 'sub', 'deep.conf'), 'needle deep\n');
+    fs.writeFileSync(path.join(dir, 'sub', 'other.txt'), 'needle text\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+        glob: '*.conf',
+      });
+      expect(result.isError).toBe(false);
+      expect(result.data.matches.sort()).toEqual(['sub/deep.conf:1:needle deep', 'top.conf:1:needle top']);
+    });
+  });
+
   test('supports ignoreCase and fixed strings', async () => {
     useLocalShell();
     const dir = workDir();
@@ -679,21 +856,49 @@ describe('stat_remote', () => {
       expect(result.data.truncated).toBe(false);
     });
   });
+
+  test('keeps rows aligned for paths with tabs and newlines', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.writeFileSync(path.join(dir, 'plain.conf'), 'plain\n');
+    const weird = 'tab\there\nnew.conf';
+    fs.writeFileSync(path.join(dir, weird), 'weird\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<StatResult>(client, 'stat_remote', {
+        alias: 'web',
+        paths: ['plain.conf', weird, 'missing.conf'],
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.data.entries.map(entry => [entry.path, entry.type])).toEqual([
+        ['plain.conf', 'file'],
+        [weird, 'file'],
+        ['missing.conf', 'missing'],
+      ]);
+      expect(result.data.truncated).toBe(false);
+    });
+  });
 });
 
 describe('atomic write_remote_file', () => {
   test('uses a unique temp path per call so concurrent edits cannot collide', () => {
-    const tempOf = (command: string): string => /__sshya_tmp=(.+)/.exec(command)?.[1] ?? '';
-    const first = tempOf(buildAtomicWriteCommand({ target: '/srv/app.conf' }));
-    const second = tempOf(buildAtomicWriteCommand({ target: '/srv/app.conf' }));
+    const tempOf = (command: string): string => /__sshya_tmp=.*\.sshya-tmp\.([a-z0-9]+)/.exec(command)?.[1] ?? '';
+    const firstCommand = buildAtomicWriteCommand({ target: '/srv/app.conf' });
+    const secondCommand = buildAtomicWriteCommand({ target: '/srv/app.conf' });
+    const first = tempOf(firstCommand);
+    const second = tempOf(secondCommand);
 
     expect(first).not.toBe('');
     expect(second).not.toBe('');
     expect(first).not.toBe(second);
     // A literal `$$` would be single-quoted by quoteRemotePath and never
     // expanded, which is the bug this test pins.
-    expect(first).not.toContain('$$');
-    expect(first.startsWith('/srv/.app.conf.sshya-tmp.')).toBe(true);
+    expect(firstCommand).not.toContain('$$');
+    // The temp path is derived from the resolved target at runtime so a
+    // symlink pointing at another filesystem still gets a same-directory rename.
+    expect(firstCommand).toContain('__sshya_tmp=$__sshya_dir/.$__sshya_base.sshya-tmp.');
   });
 
   test('reads mode, uid, and gid with a single stat invocation', () => {
@@ -753,6 +958,54 @@ describe('atomic write_remote_file', () => {
     });
   });
 
+  test('writes through a symlink and leaves the link intact', async () => {
+    useLocalShell();
+    const dir = workDir();
+    const target = path.join(dir, 'real.yml');
+    const link = path.join(dir, 'link.yml');
+    fs.writeFileSync(target, 'port: 80\n');
+    fs.chmodSync(target, 0o640);
+    fs.symlinkSync(target, link);
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ ok: boolean }>(client, 'write_remote_file', {
+        alias: 'web',
+        path: 'link.yml',
+        content: 'port: 8080\n',
+        atomic: true,
+      });
+
+      expect(result.isError).toBe(false);
+      expect(fs.readFileSync(target, 'utf8')).toBe('port: 8080\n');
+      expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(fs.readlinkSync(link)).toBe(target);
+      expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    });
+  });
+
+  test('refuses to atomically write over a directory', async () => {
+    useLocalShell();
+    const dir = workDir();
+    fs.mkdirSync(path.join(dir, 'nested'));
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<ToolError>(client, 'write_remote_file', {
+        alias: 'web',
+        path: 'nested',
+        content: 'not a directory\n',
+        atomic: true,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.data.errorKind).toBe('is_a_directory');
+      expect(fs.statSync(path.join(dir, 'nested')).isDirectory()).toBe(true);
+      expect(fs.readdirSync(path.join(dir, 'nested'))).toEqual([]);
+      expect(fs.readdirSync(dir).filter(name => name.includes('.sshya-tmp'))).toEqual([]);
+    });
+  });
+
   test('appends atomically without losing the existing bytes', async () => {
     useLocalShell();
     const dir = workDir();
@@ -773,6 +1026,82 @@ describe('atomic write_remote_file', () => {
       expect(result.isError).toBe(false);
       expect(fs.readFileSync(file, 'utf8')).toBe('one\ntwo\n');
       expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    });
+  });
+});
+
+const zshBin = findCommand('zsh');
+const busyboxBin = findCommand('busybox');
+
+describe('remote shell portability', () => {
+  test.skipIf(!zshBin)('runs the edit, write, and glob scripts under zsh', async () => {
+    useLocalShellWith(zshBin!);
+    const dir = workDir();
+    const file = path.join(dir, 'app.conf');
+    fs.writeFileSync(file, 'port 80\n');
+    fs.chmodSync(file, 0o640);
+    fs.mkdirSync(path.join(dir, 'sub'));
+    fs.writeFileSync(path.join(dir, 'sub', 'deep.conf'), 'needle deep\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      const replaced = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        oldText: 'port 80',
+        newText: 'port 8080',
+      });
+      expect(replaced.isError).toBe(false);
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 8080\n');
+      expect(fs.statSync(file).mode & 0o777).toBe(0o640);
+
+      const written = await callJson<{ ok: boolean }>(client, 'write_remote_file', {
+        alias: 'web',
+        path: 'app.conf',
+        content: 'port 9090\n',
+        atomic: true,
+      });
+      expect(written.isError).toBe(false);
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 9090\n');
+
+      const grep = await callJson<GrepResult>(client, 'grep_remote', {
+        alias: 'web',
+        pattern: 'needle',
+        glob: '*.conf',
+      });
+      expect(grep.isError).toBe(false);
+      expect(grep.data.matches).toEqual(['sub/deep.conf:1:needle deep']);
+    });
+  });
+
+  test.skipIf(!busyboxBin)('runs with BusyBox applets and falls back to md5sum', async () => {
+    const applets = busyboxPath(busyboxBin!);
+    useLocalShellWith(path.join(applets, 'sh'), `PATH='${applets}' `);
+    const dir = workDir();
+    const file = path.join(dir, 'busybox.conf');
+    fs.writeFileSync(file, 'port 80\n');
+    seed('web', dir);
+
+    await withServer({}, async (client) => {
+      // BusyBox 1.30 here has no cksum applet, so this exercises the md5sum
+      // fallback on both the read and the verification side.
+      const replaced = await callJson<ReplaceResult>(client, 'replace_in_remote_file', {
+        alias: 'web',
+        path: 'busybox.conf',
+        oldText: 'port 80',
+        newText: 'port 8080',
+      });
+      expect(replaced.isError).toBe(false);
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 8080\n');
+
+      const written = await callJson<{ ok: boolean }>(client, 'write_remote_file', {
+        alias: 'web',
+        path: 'busybox.conf',
+        content: 'port 9090\n',
+        atomic: true,
+      });
+      expect(written.isError).toBe(false);
+      expect(fs.readFileSync(file, 'utf8')).toBe('port 9090\n');
     });
   });
 });

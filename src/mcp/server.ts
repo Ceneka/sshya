@@ -31,7 +31,7 @@ const autoSync = (): Promise<unknown> => {
   return autoSyncInFlight;
 };
 import { CallLog, FEEDBACK_NOTE, instrumentToolCalls, registerReportTool } from './feedback';
-import { registerFileTools, buildAtomicWriteCommand } from './fileTools';
+import { registerFileTools, buildAtomicWriteCommand, parseAtomicWriteError } from './fileTools';
 import { resolveMcpPolicy, type McpPolicy, type McpPolicyOptions } from './policy';
 
 type ToolResult = {
@@ -695,6 +695,10 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           maxOutputBytes: 16 * 1024,
         });
 
+        // Atomic writes tag directory/symlink/special-file failures on stderr
+        // so the caller gets a precise errorKind instead of `unknown`.
+        const atomicFailure = atomic === true ? parseAtomicWriteError(result.stderr) : undefined;
+
         return ok(
           {
             ok: result.ok,
@@ -710,8 +714,8 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
               ? {}
               : {
                 exitCode: result.exitCode,
-                errorKind: result.errorKind ?? 'unknown',
-                hint: result.hint,
+                errorKind: atomicFailure?.errorKind ?? result.errorKind ?? 'unknown',
+                hint: atomicFailure?.hint ?? result.hint,
                 stderr: result.stderr || undefined,
               }),
           },
