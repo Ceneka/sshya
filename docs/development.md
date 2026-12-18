@@ -68,6 +68,27 @@ Notes for contributors:
 - Keep the in-house `src/lib/` modules in parity with the original libraries; their `*.test.ts` files compare output against the dev-only originals.
 - Typecheck with `bun run typecheck`; run tests with `bun test`.
 
+## Releasing
+
+Releases are cut from GitHub. One tag publishes everywhere:
+
+```bash
+npm version patch            # or minor/major: bumps package.json + server.json, commits, tags vX.Y.Z
+git push --follow-tags
+```
+
+The tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which:
+
+1. checks that the tag, `package.json`, and `server.json` agree,
+2. runs typecheck, tests, and the build,
+3. publishes to npm with provenance,
+4. creates the GitHub release with generated notes and the packed tarball,
+5. updates the MCP Registry entry (`io.github.Ceneka/sshya`) through GitHub OIDC.
+
+One-time setup on npmjs.com: *sshya → Settings → Trusted publishing → GitHub Actions*, repository `Ceneka/sshya`, workflow `release.yml`. Until that is configured, the workflow falls back to an `NPM_TOKEN` repository secret (an automation token).
+
+`scripts/sync-server-json.mjs` runs from the npm `version` lifecycle to keep `server.json` in step with `package.json`; `--check` only verifies (used by the release workflow). CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs typecheck, tests, and the build on every pull request.
+
 ## See also
 
 - [getting-started.md](./getting-started.md) — user-facing install and commands.

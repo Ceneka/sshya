@@ -51,7 +51,8 @@
     "bench:startup": "bun run scripts/bench-startup.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+    "prepublishOnly": "bun run typecheck && bun test && bun run build",
+    "version": "node scripts/sync-server-json.mjs && git add server.json"
   },
   "files": [
     "dist",
