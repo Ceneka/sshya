@@ -12,6 +12,7 @@ and a token-efficient CLI + MCP server built for LLM agents.
 [![node](https://img.shields.io/node/v/sshya?logo=node.js&logoColor=white)](https://nodejs.org)
 [![MCP](https://img.shields.io/badge/MCP-server-8A2BE2)](docs/mcp.md)
 [![license](https://img.shields.io/npm/l/sshya)](LICENSE)
+[![Glama MCP server](https://glama.ai/mcp/servers/Ceneka/sshya/badges/score.svg)](https://glama.ai/mcp/servers/Ceneka/sshya)
 
 [![Install in Cursor](https://img.shields.io/badge/Install%20in-Cursor-000000?logo=cursor&logoColor=white)](https://cursor.com/en/install-mcp?name=sshya&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInNzaHlhIiwibWNwIl19)
 [![Install in VS Code](https://img.shields.io/badge/Install%20in-VS%20Code-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sshya&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22sshya%22%2C%22mcp%22%5D%7D)
