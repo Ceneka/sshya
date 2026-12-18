@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.svg" width="112" alt="sshya logo">
+
 # sshya
 
 **Your servers, one keystroke away. For you and for your AI agents.**
@@ -148,7 +150,7 @@ Then just ask:
 No MCP? Agents that drive a shell can use the CLI directly:
 `sshya run web --json -- <command>`, `sshya list --json`, `sshya test web --json`.
 The [sshya Agent Skill](skills/sshya/SKILL.md) packages those rules and recipes
-for shell-capable agents.
+for shell-capable agents (`npx skills add Ceneka/sshya`).
 See [MCP server](docs/mcp.md) and [Using sshya from agents](docs/agents.md).
 
 ## Give an agent exactly what it needs
