@@ -115,12 +115,15 @@ sshya remove web                    # alias: delete
 
 ### Print
 
-`sshya print` outputs an interactive SSH command string for scripting or fzf:
+`sshya print` outputs a complete, shell-quoted `ssh` command, safe to copy or `eval`:
 
 ```bash
 sshya print my-server
-# e.g. ssh -p 2222 -t -i ~/.ssh/key user@host
+# ssh -p 2222 -t -i ~/.ssh/key ... user@host 'cd -- /srv/app && exec "$SHELL" -l'
+eval "$(sshya print my-server)"
 ```
+
+The `cd` part only appears when the connection has a remote path.
 
 Use `--json` for structured output.
 

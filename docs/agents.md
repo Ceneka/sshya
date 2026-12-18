@@ -7,7 +7,7 @@ This guide explains how agents and scripts should call the `sshya` CLI one comma
 sshya is designed for agents that call it one command at a time:
 
 - **No interactive shell.** `sshya run` executes one command in a fresh remote login shell and returns. `cd` and exports do not persist between calls; pass `cwd` (default: the connection's `remote_path`) or include `cd ... && ...` in the command. On the CLI, `--no-cwd` skips the automatic `cd` into `remote_path`. This keeps every call reproducible and avoids a fragile long-lived shell.
-- **One command per call.** `sshya run <alias> -- <command...>` (alias: `exec`) joins the command arguments and runs them through SSH. Everything is passed to your system `ssh` binary as argv, not through a local shell string.
+- **One command per call.** `sshya run <alias> [options] <command...>` (alias: `exec`) joins the command arguments and runs them through SSH. Everything after the first word that follows the alias belongs to the remote command, so `sshya run web ls -la` works; `--` is still accepted (`sshya run web --json -- uptime`). Everything is passed to your system `ssh` binary as argv, not through a local shell string.
 
 ## Warm connections
 
@@ -81,7 +81,8 @@ Common `errorKind` values:
 
 | `errorKind` | Meaning | Typical fix |
 | --- | --- | --- |
-| `alias_not_found` | (MCP) No stored connection matches the alias | Check `sshya list --json`; suggestions may show near matches |
+| `alias_not_found` | No stored connection matches the alias | Check `sshya list --json`; suggestions may show near matches |
+| `already_exists` | `add` without `--force` for an alias that exists | Pass `--force` to replace it, or pick another alias |
 | `host-key` | Host is unknown to `known_hosts` | Verify the host out of band, retry with `--accept-new-host-key`, or preload `known_hosts` with `ssh-keyscan` |
 | `host-key-changed` | Server key differs from `known_hosts` | Verify the change out of band; if legitimate run `ssh-keygen -R <host>` (or `[host]:port`) |
 | `auth` | Authentication failed (for example `Permission denied (publickey)`) | Check user and key path with `sshya show <alias> --json`; ensure the public key is in `~/.ssh/authorized_keys` |
@@ -97,6 +98,7 @@ Common `errorKind` values:
 | `remote-command` | Remote command failed or was not found | Check the command and remote PATH |
 | `invalid_input` | Rejected input (bad secret name/value, timeout value, or `--tty` with secrets) | Read the `hint` and correct the call |
 | `invalid-path` | Copy operand refused as unsafe (`host:path` or leading `-`) | Use a local path, and pass `--download` only when the remote file is the source |
+| `usage` | The command line could not be parsed (unknown option, missing argument) | Run `sshya <command> --help` |
 | `linked_connection` | Tried to change alias/user/host/port or remove a lazybackup-linked entry locally | Make the change in the lazybackup web UI; only `key_path`, `remote_path`, `readonly`, and usage history are local |
 | `store_invalid` / `io_error` / `store_locked` | Connection store corrupt, unwritable, or locked | Follow the error path and hint; the store is never overwritten when unreadable |
 
@@ -166,7 +168,7 @@ cat connections.json | sshya import - --strategy overwrite --json
 
 ## Notes for scripting
 
-- A `run` or `copy` timeout exits `124`; a failing remote command passes through its SSH exit code. `run --json` sets `"ok": false` and fills `errorKind`/`hint`.
+- A `run` or `copy` timeout exits `124`; a failing remote command passes through its SSH exit code. `run --json` sets `"ok": false` and fills `errorKind`/`hint`; a timeout also sets `timedOut: true` and `remoteMayStillRun: true`, because only local waiting stopped. With `--json`, every failure of every command carries `errorKind` and `hint`.
 - `--no-reuse` forces a cold connection (useful to verify that a host really accepts new sessions, or after changing sshd configuration).
 - Host keys are checked by OpenSSH by default. MCP tools trust an unknown key once (TOFU) unless `acceptNewHostKey: false`; the CLI opts in with `--accept-new-host-key`, and `--strict-host-key` forces an already-known key.
 - Set `SSHYA_DB=/path/to/sshm.json` to use an isolated store (useful for tests and per-agent workspaces). `SSHYA_JSON=1` forces JSON output.
