@@ -13,20 +13,26 @@ describe('classifySshError', () => {
     expect(classifySshError(`${warning}\nPermission denied (publickey).`, { exitCode: 255 })?.kind).toBe('auth');
   });
 
-  test('strips only the exact OpenSSH ControlSocket race warning line', () => {
+  test('strips only the exact OpenSSH ControlSocket race warning line for this connection', () => {
+    const socket = '/tmp/pool/abc';
     expect(
       stripControlSocketNoise(
         'before\nControlSocket /tmp/pool/abc already exists, disabling multiplexing\nafter\n',
+        socket,
       ),
     ).toBe('before\nafter\n');
     expect(
-      stripControlSocketNoise('ControlSocket /tmp/pool/abc already exists, disabling multiplexing'),
+      stripControlSocketNoise('ControlSocket /tmp/pool/abc already exists, disabling multiplexing', socket),
     ).toBe('');
-    // A remote command printing something similar is not stripped.
-    expect(stripControlSocketNoise('ControlSocket /tmp/x exists\n')).toBe('ControlSocket /tmp/x exists\n');
+    // A remote command printing something similar, or the warning for another
+    // path, is not stripped.
+    expect(stripControlSocketNoise('ControlSocket /tmp/x exists\n', socket)).toBe('ControlSocket /tmp/x exists\n');
     expect(
-      stripControlSocketNoise('warning: ControlSocket /tmp/x already exists, disabling multiplexing\n'),
-    ).toBe('warning: ControlSocket /tmp/x already exists, disabling multiplexing\n');
+      stripControlSocketNoise('ControlSocket /tmp/pool/other already exists, disabling multiplexing\n', socket),
+    ).toBe('ControlSocket /tmp/pool/other already exists, disabling multiplexing\n');
+    expect(
+      stripControlSocketNoise('warning: ControlSocket /tmp/pool/abc already exists, disabling multiplexing\n', socket),
+    ).toBe('warning: ControlSocket /tmp/pool/abc already exists, disabling multiplexing\n');
   });
 
   test('classifies host key failures with a retry hint', () => {

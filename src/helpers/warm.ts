@@ -1,5 +1,7 @@
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
+import { randomBytes } from 'crypto';
 
 /**
  * Warm gate for pooled SSH connections.
@@ -12,13 +14,19 @@ import path from 'path';
  * the leader to fail), then attach as ordinary mux clients.
  *
  * Coordination is one `<controlPath>.warming` marker created with `wx` plus a
- * single existence check on the hot path when the socket is already warm.
+ * quick liveness probe on the socket path (a local Unix-socket connect): a
+ * stale socket file left by a crashed master is removed and does not bypass
+ * the gate.
  */
 
 const POLL_INTERVAL_MS = 20;
 const STALE_AFTER_MS = 30_000;
+const PIDLESS_STALE_AFTER_MS = 2_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEADLINE_SLACK_MS = 1_000;
+const SOCKET_PROBE_TIMEOUT_MS = 200;
+const MARKER_MISS_RETRIES = 5;
+const MARKER_READ_MAX_BYTES = 64 * 1024;
 
 export const warmMarkerPath = (socketPath: string): string => `${socketPath}.warming`;
 
@@ -68,51 +76,123 @@ interface FollowerWatcher {
 
 type FollowerSignal = 'socket' | 'marker-gone' | 'stale';
 type FollowerOutcome = FollowerSignal | 'deadline' | 'timeout' | 'aborted';
+type SocketProbe = 'ready' | 'absent' | 'dead';
 
 /** In-process followers share one poll loop per control socket. */
 const followerWatchers = new Map<string, FollowerWatcher>();
 
 const makeNonce = (): string =>
-  `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  `${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`;
 
-const socketReady = (socketPath: string): boolean => {
+const connectUnixSocket = (socketPath: string): Promise<'ready' | 'not-ready'> =>
+  new Promise((resolve) => {
+    let settled = false;
+    let socket: net.Socket | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (outcome: 'ready' | 'not-ready'): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (socket) {
+        socket.removeAllListeners();
+        socket.on('error', () => {});
+        socket.destroy();
+      }
+      resolve(outcome);
+    };
+    try {
+      socket = net.connect({ path: socketPath });
+    } catch {
+      finish('not-ready');
+      return;
+    }
+    timer = setTimeout(() => finish('not-ready'), SOCKET_PROBE_TIMEOUT_MS);
+    timer.unref?.();
+    socket.once('connect', () => finish('ready'));
+    socket.once('error', () => finish('not-ready'));
+  });
+
+/**
+ * Check whether a pooled socket is live. A healthy listening socket is ready
+ * immediately; anything else (ECONNREFUSED/ENOENT/timeout for a stale file) is
+ * dead and removed only if the path still points at the same inode we probed.
+ */
+const probeAndReapSocket = async (socketPath: string): Promise<SocketProbe> => {
+  let before: fs.Stats;
   try {
-    return fs.existsSync(socketPath);
+    before = fs.lstatSync(socketPath);
   } catch {
-    return false;
+    return 'absent';
   }
+  if ((await connectUnixSocket(socketPath)) === 'ready') {
+    return 'ready';
+  }
+  try {
+    const after = fs.lstatSync(socketPath);
+    if (after.ino === before.ino && after.dev === before.dev) {
+      fs.unlinkSync(socketPath);
+    }
+  } catch {
+    // The path changed or was already removed; leave it alone.
+  }
+  return 'dead';
 };
 
 const readMarker = (markerPath: string): MarkerSnapshot | undefined => {
-  let raw: string;
-  let mtimeMs: number | undefined;
+  let fd: number;
   try {
-    const stat = fs.statSync(markerPath);
-    mtimeMs = stat.mtimeMs;
-    raw = fs.readFileSync(markerPath, 'utf8');
+    fd = fs.openSync(markerPath, 'r');
   } catch {
     return undefined;
   }
-
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    const stat = fs.fstatSync(fd);
+    const size = Math.min(Math.max(0, stat.size), MARKER_READ_MAX_BYTES);
+    const buffer = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const read = fs.readSync(fd, buffer, offset, size - offset, offset);
+      if (read <= 0) {
+        break;
+      }
+      offset += read;
+    }
+    const raw = buffer.subarray(0, offset).toString('utf8');
+    const mtimeMs = stat.mtimeMs;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = undefined;
+    }
+
+    if (typeof parsed === 'object' && parsed !== null) {
+      const record = parsed as Record<string, unknown>;
+      return {
+        raw,
+        mtimeMs,
+        pid: typeof record.pid === 'number' && Number.isInteger(record.pid) ? record.pid : undefined,
+        at: typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : undefined,
+        nonce: typeof record.nonce === 'string' ? record.nonce : undefined,
+      };
+    }
+
+    return { raw, mtimeMs };
   } catch {
-    parsed = undefined;
+    return undefined;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Already closed.
+    }
   }
-
-  if (typeof parsed === 'object' && parsed !== null) {
-    const record = parsed as Record<string, unknown>;
-    return {
-      raw,
-      mtimeMs,
-      pid: typeof record.pid === 'number' && Number.isInteger(record.pid) ? record.pid : undefined,
-      at: typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : undefined,
-      nonce: typeof record.nonce === 'string' ? record.nonce : undefined,
-    };
-  }
-
-  return { raw, mtimeMs };
 };
 
 const isProcessAlive = (pid: number): boolean => {
@@ -128,7 +208,19 @@ const isProcessAlive = (pid: number): boolean => {
 };
 
 const isMarkerStale = (marker: MarkerSnapshot, now: number, staleAfterMs: number): boolean => {
-  if (marker.pid !== undefined && !isProcessAlive(marker.pid)) {
+  if (marker.pid === undefined) {
+    // A marker written by a leader killed between open and write (empty or
+    // malformed) has no readable pid; reclaim it quickly.
+    const reference = marker.at ?? marker.mtimeMs;
+    if (reference !== undefined && now - reference > PIDLESS_STALE_AFTER_MS) {
+      return true;
+    }
+    if (marker.mtimeMs !== undefined && now - marker.mtimeMs > PIDLESS_STALE_AFTER_MS) {
+      return true;
+    }
+    return false;
+  }
+  if (!isProcessAlive(marker.pid)) {
     return true;
   }
   const reference = marker.at ?? marker.mtimeMs;
@@ -192,27 +284,44 @@ const tryCreateMarker = (
   }
 };
 
-const unlinkOwnedMarker = (markerPath: string, nonce: string): void => {
+/**
+ * Remove a marker only if its content still matches, using rename-then-verify
+ * so a fresh marker created concurrently is never deleted. On mismatch the
+ * moved marker is renamed back (best effort).
+ */
+const removeMarkerIf = (
+  markerPath: string,
+  matches: (marker: MarkerSnapshot) => boolean,
+): boolean => {
+  const temp = `${markerPath}.${process.pid}.${randomBytes(4).toString('hex')}.del`;
   try {
-    const marker = readMarker(markerPath);
-    if (marker?.nonce === nonce) {
-      fs.unlinkSync(markerPath);
-    }
+    fs.renameSync(markerPath, temp);
   } catch {
-    // The marker may already be gone (socket appeared first).
+    return false;
   }
+  const moved = readMarker(temp);
+  if (moved && matches(moved)) {
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      // Best effort.
+    }
+    return true;
+  }
+  try {
+    fs.renameSync(temp, markerPath);
+  } catch {
+    // Best effort; nothing else to restore if the path was recreated.
+  }
+  return false;
+};
+
+const unlinkOwnedMarker = (markerPath: string, nonce: string): void => {
+  removeMarkerIf(markerPath, marker => marker.nonce === nonce);
 };
 
 const unlinkStaleMarker = (markerPath: string, raw: string): void => {
-  try {
-    // Re-read before unlinking so a fresh marker created by another process in
-    // the meantime is never removed.
-    if (fs.readFileSync(markerPath, 'utf8') === raw) {
-      fs.unlinkSync(markerPath);
-    }
-  } catch {
-    // Already gone.
-  }
+  removeMarkerIf(markerPath, marker => marker.raw === raw);
 };
 
 const startLeaderCleanup = (
@@ -236,21 +345,29 @@ const startLeaderCleanup = (
     unlinkOwnedMarker(markerPath, nonce);
   };
 
-  const check = (): void => {
+  const check = async (): Promise<void> => {
     if (released) {
       return;
     }
-    if (socketReady(socketPath)) {
+    const state = await probeAndReapSocket(socketPath);
+    if (released) {
+      return;
+    }
+    if (state === 'ready') {
       release();
       return;
     }
-    timer = setTimeout(check, pollMs);
+    timer = setTimeout(() => {
+      void check();
+    }, pollMs);
     // The ssh child is the foreground work; this cleanup must never keep a CLI
     // process alive after its child has exited.
     timer.unref?.();
   };
 
-  timer = setTimeout(check, pollMs);
+  timer = setTimeout(() => {
+    void check();
+  }, pollMs);
   timer.unref?.();
   return { release };
 };
@@ -287,11 +404,15 @@ const registerFollowerWaiter = (
       }
     };
 
-    const tick = (): void => {
+    const tick = async (): Promise<void> => {
       if (current.done) {
         return;
       }
-      if (socketReady(socketPath)) {
+      const state = await probeAndReapSocket(socketPath);
+      if (current.done) {
+        return;
+      }
+      if (state === 'ready') {
         finish('socket');
         return;
       }
@@ -304,10 +425,14 @@ const registerFollowerWaiter = (
         finish('stale');
         return;
       }
-      current.timer = setTimeout(tick, pollMs);
+      current.timer = setTimeout(() => {
+        void tick();
+      }, pollMs);
     };
 
-    current.timer = setTimeout(tick, pollMs);
+    current.timer = setTimeout(() => {
+      void tick();
+    }, pollMs);
   }
 
   const thisWatcher = watcher;
@@ -407,11 +532,18 @@ export const acquireWarmSlot = async (
     aborted: false,
     timedOut: false,
   });
-
-  // Hot path: a warm master means one stat and no marker work at all.
-  if (socketReady(socketPath)) {
-    return ready('ready');
-  }
+  const abortedResult = (): WarmSlotResult => ({
+    role: 'aborted',
+    waitedMs: elapsed(),
+    aborted: true,
+    timedOut: false,
+  });
+  const timedOutResult = (): WarmSlotResult => ({
+    role: 'timedOut',
+    waitedMs: elapsed(),
+    aborted: false,
+    timedOut: true,
+  });
 
   const markerPath = warmMarkerPath(socketPath);
   const pollMs = options.pollMs ?? POLL_INTERVAL_MS;
@@ -422,20 +554,19 @@ export const acquireWarmSlot = async (
   const callDeadlineAt = options.timeoutMs !== undefined && options.timeoutMs > 0
     ? startedAt + options.timeoutMs
     : undefined;
+  const timeoutBound = callDeadlineAt !== undefined && callDeadlineAt <= connectDeadlineAt;
+  const deadlineAt = timeoutBound ? callDeadlineAt! : connectDeadlineAt;
 
   let reclaimedStale = false;
+  let markerMissRetries = 0;
 
   for (;;) {
-    if (socketReady(socketPath)) {
+    const socketState = await probeAndReapSocket(socketPath);
+    if (socketState === 'ready') {
       return ready('ready');
     }
     if (options.signal?.aborted) {
-      return {
-        role: 'aborted',
-        waitedMs: elapsed(),
-        aborted: true,
-        timedOut: false,
-      };
+      return abortedResult();
     }
 
     const nonce = makeNonce();
@@ -461,10 +592,15 @@ export const acquireWarmSlot = async (
     // Marker exists. Reclaim it once if its owner is gone or it is too old.
     const marker = readMarker(markerPath);
     if (!marker) {
-      // The leader removed it between our create attempt and read; treat it as
-      // a failed leader and proceed normally.
+      // The leader removed it between our create attempt and read. Loop back
+      // to election (bounded) so one caller leads instead of everyone racing.
+      if (markerMissRetries < MARKER_MISS_RETRIES) {
+        markerMissRetries += 1;
+        continue;
+      }
       return ready('follower');
     }
+    markerMissRetries = 0;
     if (isMarkerStale(marker, Date.now(), staleAfterMs)) {
       if (reclaimedStale) {
         return ready('follower');
@@ -485,23 +621,21 @@ export const acquireWarmSlot = async (
     switch (outcome) {
       case 'socket':
         return ready('follower');
-      case 'marker-gone':
       case 'deadline':
         return ready('follower');
       case 'timeout':
-        return {
-          role: 'timedOut',
-          waitedMs: elapsed(),
-          aborted: false,
-          timedOut: true,
-        };
+        return timedOutResult();
       case 'aborted':
-        return {
-          role: 'aborted',
-          waitedMs: elapsed(),
-          aborted: true,
-          timedOut: false,
-        };
+        return abortedResult();
+      case 'marker-gone': {
+        // The leader failed without creating a socket. Re-enter election so
+        // exactly one waiter becomes the new leader and the rest follow it;
+        // the same deadline bounds the retry.
+        if (Date.now() >= deadlineAt) {
+          return timeoutBound ? timedOutResult() : ready('follower');
+        }
+        continue;
+      }
       case 'stale': {
         if (reclaimedStale) {
           return ready('follower');
@@ -510,6 +644,9 @@ export const acquireWarmSlot = async (
         const stale = readMarker(markerPath);
         if (stale && isMarkerStale(stale, Date.now(), staleAfterMs)) {
           unlinkStaleMarker(markerPath, stale.raw);
+        }
+        if (Date.now() >= deadlineAt) {
+          return timeoutBound ? timedOutResult() : ready('follower');
         }
         continue;
       }

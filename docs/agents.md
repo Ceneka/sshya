@@ -35,7 +35,7 @@ Every JSON result reports:
 
 Non-JSON runs stream stdout untouched and are not truncated. The MCP tools default to 8 KiB stdout + 4 KiB stderr in `headtail` mode; see [mcp.md](./mcp.md).
 
-When a captured stream is truncated, the full raw bytes are saved locally and the result carries `outputId` (the marker and `hint` name it), plus absolute `stdoutPath`/`stderrPath` for the existing spill files in CLI `--json`. Do not re-run the command to see the middle: use `read_output` over MCP or `sshya output <id>` on the CLI (`--grep`, `--context`, `--offset`/`--limit`, `--tail`, `--stream`). Small outputs never touch disk; saved outputs are secret-redacted, expire after `SSHYA_SPILL_TTL` seconds (default 24h), and live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (override with `SSHYA_SPILL_DIR`, disable with `SSHYA_SPILL=0`). `sshya output list` and `sshya output clear` inspect and remove saved outputs.
+When a captured stream is truncated, the full raw bytes are saved locally and the result carries `outputId` (the marker and `hint` name it; the hint lists only the streams whose spill was persisted), plus absolute `stdoutPath`/`stderrPath` for the existing spill files in CLI `--json`. Do not re-run the command to see the middle: use `read_output` over MCP or `sshya output <id>` on the CLI (`--grep`, `--context`, `--offset`/`--limit`, `--tail`, `--stream`); grep matches only the first 64 KiB of a line and CRLF line endings are displayed without the trailing `\r`. Small outputs never touch disk; runs that use secrets never spill to disk, saved outputs expire after `SSHYA_SPILL_TTL` seconds (default 24h), and live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (override with `SSHYA_SPILL_DIR`, disable with `SSHYA_SPILL=0`). `sshya output list` and `sshya output clear` inspect and remove saved outputs.
 
 ## Example JSON result
 
@@ -118,7 +118,7 @@ Interactive prompts are still used when you omit flags in a terminal. With no TT
 - A timed-out `run` exits with code `124`. A failing remote command passes through its SSH exit code.
 - `copy` has a 300 s default timeout in non-interactive mode (`--timeout 0` disables it).
 - `test` and `doctor --probe` default to a 5 s timeout.
-- On timeout, sshya kills the local `ssh` client and its process group. Without a remote TTY, the remote command is not guaranteed to die; MCP results mark `remoteMayStillRun: true`.
+- On timeout, sshya kills the local `ssh` client and its process group. Without a remote TTY, the remote command is not guaranteed to die; MCP results mark `remoteMayStillRun: true`. If the timeout expires while waiting for another call's pooled SSH login before ssh is spawned, the command was not started: `timedOut: true` is returned with `remoteMayStillRun: false` and a hint saying the command was not started. Cancelling the wait with an AbortSignal returns `errorKind: "cancelled"` without spawning.
 
 ## Stdin
 
@@ -170,7 +170,7 @@ cat connections.json | sshya import - --strategy overwrite --json
 
 ## Notes for scripting
 
-- A `run` or `copy` timeout exits `124`; a failing remote command passes through its SSH exit code. `run --json` sets `"ok": false` and fills `errorKind`/`hint`; a timeout also sets `timedOut: true` and `remoteMayStillRun: true`, because only local waiting stopped. With `--json`, every failure of every command carries `errorKind` and `hint`.
+- A `run` or `copy` timeout exits `124`; a failing remote command passes through its SSH exit code. `run --json` sets `"ok": false` and fills `errorKind`/`hint`; a timeout also sets `timedOut: true` and `remoteMayStillRun: true` when the command had started (a wait timeout at the warm gate reports `remoteMayStillRun: false` and that the command was not started). With `--json`, every failure of every command carries `errorKind` and `hint`.
 - `--no-reuse` forces a cold connection (useful to verify that a host really accepts new sessions, or after changing sshd configuration).
 - Host keys are checked by OpenSSH by default. MCP tools trust an unknown key once (TOFU) unless `acceptNewHostKey: false`; the CLI opts in with `--accept-new-host-key`, and `--strict-host-key` forces an already-known key.
 - Set `SSHYA_DB=/path/to/sshm.json` to use an isolated store (useful for tests and per-agent workspaces). `SSHYA_JSON=1` forces JSON output.

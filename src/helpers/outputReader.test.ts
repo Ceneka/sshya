@@ -278,6 +278,49 @@ describe('readOutput grep', () => {
   });
 });
 
+describe('readOutput line handling and perf', () => {
+  test('strips one trailing CR from CRLF lines for display, tail, and grep', async () => {
+    writeOutput('ocrlf000001', [], { raw: 'alpha\r\nbeta\r\n' });
+
+    const range = await readOutput('ocrlf000001');
+    expect(range.totalLines).toBe(2);
+    expect(range.content).toBe('1\talpha\n2\tbeta');
+
+    const tail = await readOutput('ocrlf000001', { tail: 1 });
+    expect(tail.content).toBe('2\tbeta');
+
+    const grep = await readOutput('ocrlf000001', { grep: '^beta$' });
+    expect(grep.matches).toBe(1);
+    expect(grep.content).toBe('2\tbeta');
+  });
+
+  test('reads an 8 MiB single line quickly and returns at most maxBytes', async () => {
+    const huge = 'a'.repeat(8 * 1024 * 1024);
+    writeOutput('ohuge000001', [], { raw: huge });
+
+    const started = Date.now();
+    const result = await readOutput('ohuge000001', { maxBytes: 512 });
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeLessThan(1000);
+    expect(result.totalLines).toBe(1);
+    expect(result.partialLine).toBe(true);
+    expect(result.truncated).toBe(true);
+    expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(512);
+    expect(result.content.startsWith('1\t')).toBe(true);
+  });
+
+  test('grep matches only the first 64 KiB of a long line', async () => {
+    const line = `early ${'x'.repeat(70 * 1024)} late-needle`;
+    writeOutput('ogrep000105', [], { raw: `${line}\n` });
+
+    const early = await readOutput('ogrep000105', { grep: 'early' });
+    expect(early.matches).toBe(1);
+    const late = await readOutput('ogrep000105', { grep: 'late-needle' });
+    expect(late.matches).toBe(0);
+  });
+});
+
 describe('readOutput validation and errors', () => {
   test('reads stderr when requested and reports a missing stream', async () => {
     writeOutput('oerr0000001', ['err one', 'err two'], { stream: 'stderr' });

@@ -3,6 +3,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { Connection } from '../database';
+import { controlSocketPath } from '../helpers/control';
+import { warmMarkerPath } from '../helpers/warm';
 import {
   DEFAULT_COPY_TIMEOUT_MS,
   copyLocalOperandProblem,
@@ -326,6 +328,94 @@ describe('executeCopy', () => {
     expect(result.errorKind).toBe('unknown');
     expect(result.hint).toContain('scp exited with code 1');
     expect(result.hint).toContain('without writing to stderr');
+  });
+});
+
+describe('executeCopy warm gate outcomes', () => {
+  const withControlDir = async (
+    name: string,
+    scpBody: string,
+    run: () => Promise<void>,
+  ) => {
+    const controlDir = path.join(tempDir, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const previousControlDir = process.env.SSHYA_CONTROL_DIR;
+    const previousReuse = process.env.SSHYA_REUSE;
+    const previousScp = process.env.SSHYA_SCP_BIN;
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      delete process.env.SSHYA_REUSE;
+      fs.mkdirSync(controlDir, { recursive: true, mode: 0o700 });
+      const socketPath = controlSocketPath(connection);
+      fs.writeFileSync(
+        warmMarkerPath(socketPath),
+        JSON.stringify({ pid: process.pid, at: Date.now(), nonce: 'other' }),
+      );
+      process.env.SSHYA_SCP_BIN = writeScript(`${name}-scp.sh`, scpBody);
+      await run();
+    } finally {
+      if (previousControlDir === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControlDir;
+      }
+      if (previousReuse === undefined) {
+        delete process.env.SSHYA_REUSE;
+      } else {
+        process.env.SSHYA_REUSE = previousReuse;
+      }
+      if (previousScp === undefined) {
+        delete process.env.SSHYA_SCP_BIN;
+      } else {
+        process.env.SSHYA_SCP_BIN = previousScp;
+      }
+      fs.rmSync(controlDir, { recursive: true, force: true });
+    }
+  };
+
+  const probeSafeScp = (spawnMarker: string): string => [
+    'if [ "$#" -eq 1 ] && [ "$1" = "-s" ]; then',
+    "  printf 'scp: unknown option -- s\\nusage: scp [-346ABCOpqRrTv] [-c cipher] source ... target\\n' >&2",
+    '  exit 1',
+    'fi',
+    `printf ran > '${spawnMarker}'`,
+  ].join('\n');
+
+  test('a timeout waiting at the gate reports the command was not started', async () => {
+    const spawnMarker = path.join(tempDir, 'copy-gate-timeout-spawned');
+    await withControlDir('copy-gate-timeout', probeSafeScp(spawnMarker), async () => {
+      const result = await executeCopy(connection, '/tmp/local', '/tmp/remote', {
+        timeoutMs: 120,
+        reuse: true,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.timedOut).toBe(true);
+      expect(result.remoteMayStillRun).toBe(false);
+      expect(result.errorKind).toBe('timeout');
+      expect(result.hint).toContain('waiting for the pooled SSH connection');
+      expect(result.hint).toContain('was not started');
+      expect(result.hint).not.toContain('may still be running');
+      expect(fs.existsSync(spawnMarker)).toBe(false);
+    });
+  });
+
+  test('an aborted wait does not spawn scp and reports cancelled', async () => {
+    const spawnMarker = path.join(tempDir, 'copy-gate-abort-spawned');
+    await withControlDir('copy-gate-abort', probeSafeScp(spawnMarker), async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const result = await executeCopy(connection, '/tmp/local', '/tmp/remote', {
+        timeoutMs: 5000,
+        reuse: true,
+        signal: controller.signal,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.timedOut).toBe(false);
+      expect(result.errorKind).toBe('cancelled');
+      expect(result.hint).toContain('cancelled');
+      expect(fs.existsSync(spawnMarker)).toBe(false);
+    });
   });
 });
 

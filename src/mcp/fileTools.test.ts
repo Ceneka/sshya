@@ -1493,6 +1493,43 @@ describe('grep_remote', () => {
       expect(result.data.hint).not.toContain('fixed: true');
     });
   });
+
+  test('does not return outputId when only stderr was spilled', async () => {
+    const previousSpillDir = process.env.SSHYA_SPILL_DIR;
+    const spillDir = path.join(tempDir, `grep-stderr-spill-${counter++}`);
+    process.env.SSHYA_SPILL_DIR = spillDir;
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'ssh-grep-stderr-spill.sh',
+      [
+        'i=0',
+        'while [ "$i" -lt 500 ]; do printf "warning %04d padding padding padding padding\\n" "$i" >&2; i=$((i+1)); done',
+        "printf 'a.conf:1:needle\\n'",
+        'exit 0',
+      ].join('\n'),
+    );
+    seed('web', workDir());
+    try {
+      await withServer({}, async (client) => {
+        const result = await callJson<GrepResult & { outputId?: string }>(client, 'grep_remote', {
+          alias: 'web',
+          pattern: 'needle',
+        });
+        expect(result.isError).toBe(false);
+        expect(result.data.matches).toEqual(['a.conf:1:needle']);
+        expect(result.data.outputId).toBeUndefined();
+      });
+      const files = fs.readdirSync(spillDir);
+      expect(files.some(name => name.endsWith('.stderr'))).toBe(true);
+      expect(files.some(name => name.endsWith('.stdout'))).toBe(false);
+      expect(files.some(name => name.endsWith('.json'))).toBe(true);
+    } finally {
+      if (previousSpillDir === undefined) {
+        delete process.env.SSHYA_SPILL_DIR;
+      } else {
+        process.env.SSHYA_SPILL_DIR = previousSpillDir;
+      }
+    }
+  });
 });
 
 describe('stat_remote', () => {

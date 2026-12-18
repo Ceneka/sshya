@@ -1,5 +1,4 @@
 import fs from 'fs';
-import { StringDecoder } from 'string_decoder';
 import {
   getSpillTtlSeconds,
   isValidOutputId,
@@ -20,6 +19,8 @@ export const READ_OUTPUT_MAX_LIMIT = 2000;
 export const READ_OUTPUT_DEFAULT_MAX_BYTES = 8 * 1024;
 export const READ_OUTPUT_MAX_MAX_BYTES = 256 * 1024;
 export const READ_OUTPUT_MAX_CONTEXT = 20;
+/** Grep matches consider only the first 64 KiB of a very long line. */
+export const READ_OUTPUT_GREP_LINE_MAX_BYTES = 64 * 1024;
 
 export class OutputReadError extends Error {
   readonly errorKind: string;
@@ -62,6 +63,8 @@ export interface ReadOutputResult {
 interface Line {
   lineNumber: number;
   text: string;
+  /** True when the line exceeded the reader's per-line text bound. */
+  cut?: boolean;
 }
 
 const ttlHint = (): string => {
@@ -247,40 +250,124 @@ const truncateUtf8 = (text: string, maxBytes: number): string => {
   return slice.toString('utf8');
 };
 
-async function* readLines(filePath: string): AsyncGenerator<Line> {
+/** Drop trailing bytes that would leave a broken UTF-8 code point in a cut prefix. */
+const trimIncompleteUtf8Tail = (buffer: Buffer): Buffer => {
+  let index = buffer.length - 1;
+  let continuations = 0;
+  while (index >= 0 && (buffer[index]! & 0xc0) === 0x80 && continuations < 3) {
+    index -= 1;
+    continuations += 1;
+  }
+  if (index < 0) {
+    return buffer;
+  }
+  const lead = buffer[index]!;
+  const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+  if (continuations + 1 < expected) {
+    return buffer.subarray(0, index);
+  }
+  return buffer;
+};
+
+interface ScanLine {
+  lineNumber: number;
+  text: string;
+  cut: boolean;
+}
+
+const normalizeCap = (value: number): number =>
+  Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+
+/**
+ * Scan a spill file by byte offsets. Lines outside the requested text cap are
+ * counted without being materialized; for retained lines only the bounded
+ * prefix is decoded, so a single 64 MiB line costs O(cap) memory.
+ */
+const scanLines = async (
+  filePath: string,
+  textCapForLine: (lineNumber: number) => number,
+  onLine: (line: ScanLine) => boolean | void,
+): Promise<number> => {
   const handle = await fs.promises.open(filePath, 'r');
   try {
-    const decoder = new StringDecoder('utf8');
     const buffer = Buffer.allocUnsafe(64 * 1024);
-    let carry = '';
-    let lineNumber = 0;
-    while (true) {
+    let lineNumber = 1;
+    let cap = normalizeCap(textCapForLine(lineNumber));
+    let chunks: Buffer[] = [];
+    let retainedBytes = 0;
+    let lineBytes = 0;
+    let totalLines = 0;
+    let stopped = false;
+
+    const finishLine = (): boolean => {
+      const cut = cap > 0 && lineBytes > cap;
+      let text = '';
+      if (cap > 0) {
+        let raw = chunks.length === 1
+          ? chunks[0]!
+          : chunks.length === 0
+            ? Buffer.alloc(0)
+            : Buffer.concat(chunks, retainedBytes);
+        if (cut) {
+          raw = trimIncompleteUtf8Tail(raw);
+        } else if (raw.length > 0 && raw[raw.length - 1] === 0x0d) {
+          // Strip one trailing CR so CRLF lines display and match cleanly.
+          raw = raw.subarray(0, raw.length - 1);
+        }
+        text = raw.toString('utf8');
+      }
+      totalLines = lineNumber;
+      const line: ScanLine = { lineNumber, text, cut };
+      lineNumber += 1;
+      chunks = [];
+      retainedBytes = 0;
+      lineBytes = 0;
+      cap = normalizeCap(textCapForLine(lineNumber));
+      return onLine(line) !== false;
+    };
+
+    const addSegment = (start: number, end: number): void => {
+      const length = end - start;
+      if (length <= 0) {
+        return;
+      }
+      lineBytes += length;
+      if (cap > 0 && retainedBytes < cap) {
+        const take = Math.min(length, cap - retainedBytes);
+        chunks.push(Buffer.from(buffer.subarray(start, start + take)));
+        retainedBytes += take;
+      }
+    };
+
+    while (!stopped) {
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
       if (bytesRead === 0) {
         break;
       }
-      const text = carry + decoder.write(buffer.subarray(0, bytesRead));
-      let start = 0;
-      while (true) {
-        const newline = text.indexOf('\n', start);
-        if (newline < 0) {
+      let pos = 0;
+      while (pos < bytesRead) {
+        const found = buffer.indexOf(0x0a, pos);
+        if (found < 0 || found >= bytesRead) {
+          addSegment(pos, bytesRead);
+          pos = bytesRead;
           break;
         }
-        lineNumber += 1;
-        yield { lineNumber, text: text.slice(start, newline) };
-        start = newline + 1;
+        addSegment(pos, found);
+        pos = found + 1;
+        if (finishLine() === false) {
+          stopped = true;
+          break;
+        }
       }
-      carry = text.slice(start);
     }
-    carry += decoder.end();
-    if (carry.length > 0) {
-      lineNumber += 1;
-      yield { lineNumber, text: carry };
+    if (!stopped && lineBytes > 0) {
+      finishLine();
     }
+    return totalLines;
   } finally {
     await handle.close();
   }
-}
+};
 
 interface CollectedLines {
   parts: string[];
@@ -300,32 +387,34 @@ const emptyCollected = (): CollectedLines => ({
 
 const appendLine = (
   state: CollectedLines,
-  lineNumber: number,
-  text: string,
+  line: Line,
   maxBytes: number,
   addSeparator = false,
 ): boolean => {
-  const candidate = `${lineNumber}\t${text}`;
-  const candidateBytes = Buffer.byteLength(candidate, 'utf8');
-  const withSeparator = addSeparator && state.parts.length > 0;
-  // Newline between parts (1), plus "\n--\n" when a new grep group starts (4).
-  const separatorBytes = withSeparator ? 4 : state.parts.length > 0 ? 1 : 0;
-  if (state.bytes + separatorBytes + candidateBytes <= maxBytes) {
-    if (withSeparator) {
-      state.parts.push('--');
+  const { lineNumber, text } = line;
+  const prefix = `${lineNumber}\t`;
+  const prefixBytes = Buffer.byteLength(prefix, 'utf8');
+  if (line.cut !== true) {
+    const candidate = `${prefix}${text}`;
+    const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+    const withSeparator = addSeparator && state.parts.length > 0;
+    // Newline between parts (1), plus "\n--\n" when a new grep group starts (4).
+    const separatorBytes = withSeparator ? 4 : state.parts.length > 0 ? 1 : 0;
+    if (state.bytes + separatorBytes + candidateBytes <= maxBytes) {
+      if (withSeparator) {
+        state.parts.push('--');
+      }
+      state.parts.push(candidate);
+      state.bytes += separatorBytes + candidateBytes;
+      state.firstLine ??= lineNumber;
+      state.lastLine = lineNumber;
+      return true;
     }
-    state.parts.push(candidate);
-    state.bytes += separatorBytes + candidateBytes;
-    state.firstLine ??= lineNumber;
-    state.lastLine = lineNumber;
-    return true;
   }
   if (state.parts.length === 0) {
-    const prefix = `${lineNumber}\t`;
-    const prefixBytes = Buffer.byteLength(prefix, 'utf8');
     const fragment = prefixBytes < maxBytes
       ? prefix + truncateUtf8(text, maxBytes - prefixBytes)
-      : truncateUtf8(candidate, maxBytes);
+      : truncateUtf8(`${prefix}${text}`, maxBytes);
     if (fragment.length > 0) {
       state.parts.push(fragment);
       state.bytes = Buffer.byteLength(fragment, 'utf8');
@@ -360,16 +449,18 @@ const readRange = async (
 ): Promise<RangeResult> => {
   const end = start + limit - 1;
   const state = emptyCollected();
-  let totalLines = 0;
   let stopped = false;
-  for await (const line of readLines(filePath)) {
-    totalLines = line.lineNumber;
-    if (!stopped && line.lineNumber >= start && line.lineNumber <= end) {
-      if (!appendLine(state, line.lineNumber, line.text, maxBytes)) {
-        stopped = true;
+  const totalLines = await scanLines(
+    filePath,
+    lineNumber => (!stopped && lineNumber >= start && lineNumber <= end ? maxBytes : 0),
+    (line) => {
+      if (!stopped && line.lineNumber >= start && line.lineNumber <= end) {
+        if (!appendLine(state, line, maxBytes)) {
+          stopped = true;
+        }
       }
-    }
-  }
+    },
+  );
   if (state.lastLine === undefined) {
     const hint = start > totalLines
       ? `offset ${start} is past the end of the output (${totalLines} lines).`
@@ -410,20 +501,19 @@ const readTail = async (
   tail: number,
   maxBytes: number,
 ): Promise<RangeResult> => {
-  const ring = new Array<Line | undefined>(tail);
-  let totalLines = 0;
-  for await (const line of readLines(filePath)) {
-    totalLines = line.lineNumber;
-    ring[(line.lineNumber - 1) % tail] = line;
-  }
-  const count = Math.min(tail, totalLines);
+  const totalLines = await scanLines(filePath, () => 0, () => {});
+  const firstLineNumber = Math.max(1, totalLines - tail + 1);
   const ordered: Line[] = [];
-  for (let index = 0; index < count; index += 1) {
-    const slot = (totalLines - count + index) % tail;
-    const item = ring[slot];
-    if (item) {
-      ordered.push(item);
-    }
+  if (totalLines > 0) {
+    await scanLines(
+      filePath,
+      lineNumber => (lineNumber >= firstLineNumber && lineNumber <= totalLines ? maxBytes : 0),
+      (line) => {
+        if (line.lineNumber >= firstLineNumber && line.lineNumber <= totalLines) {
+          ordered.push(line);
+        }
+      },
+    );
   }
 
   const kept: string[] = [];
@@ -434,22 +524,24 @@ const readTail = async (
   let lastLine: number | undefined;
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const item = ordered[index]!;
-    const candidate = `${item.lineNumber}\t${item.text}`;
-    const candidateBytes = Buffer.byteLength(candidate, 'utf8');
-    const separator = kept.length > 0 ? 1 : 0;
-    if (bytes + separator + candidateBytes <= maxBytes) {
-      kept.push(candidate);
-      bytes += separator + candidateBytes;
-      lastLine ??= item.lineNumber;
-      firstLine = item.lineNumber;
-      continue;
+    if (item.cut !== true) {
+      const candidate = `${item.lineNumber}\t${item.text}`;
+      const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+      const separator = kept.length > 0 ? 1 : 0;
+      if (bytes + separator + candidateBytes <= maxBytes) {
+        kept.push(candidate);
+        bytes += separator + candidateBytes;
+        lastLine ??= item.lineNumber;
+        firstLine = item.lineNumber;
+        continue;
+      }
     }
     if (kept.length === 0) {
       const prefix = `${item.lineNumber}\t`;
       const prefixBytes = Buffer.byteLength(prefix, 'utf8');
       const fragment = prefixBytes < maxBytes
         ? prefix + truncateUtf8(item.text, maxBytes - prefixBytes)
-        : truncateUtf8(candidate, maxBytes);
+        : truncateUtf8(`${prefix}${item.text}`, maxBytes);
       if (fragment.length > 0) {
         kept.push(fragment);
       }
@@ -495,13 +587,15 @@ const readGrep = async (
   maxBytes: number,
 ): Promise<GrepResult> => {
   const matchLines: number[] = [];
-  let totalLines = 0;
-  for await (const line of readLines(filePath)) {
-    totalLines = line.lineNumber;
-    if (regex.test(line.text)) {
-      matchLines.push(line.lineNumber);
-    }
-  }
+  const totalLines = await scanLines(
+    filePath,
+    () => READ_OUTPUT_GREP_LINE_MAX_BYTES,
+    (line) => {
+      if (regex.test(line.text)) {
+        matchLines.push(line.lineNumber);
+      }
+    },
+  );
   if (matchLines.length === 0) {
     return { totalLines, matches: 0, content: '' };
   }
@@ -518,37 +612,59 @@ const readGrep = async (
     }
   }
 
+  const inAnyRange = (lineNumber: number): boolean => {
+    let low = 0;
+    let high = ranges.length - 1;
+    while (low <= high) {
+      const middle = (low + high) >> 1;
+      const range = ranges[middle]!;
+      if (lineNumber < range.start) {
+        high = middle - 1;
+      } else if (lineNumber > range.end) {
+        low = middle + 1;
+      } else {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const state = emptyCollected();
   let rangeIndex = 0;
   let lastRangeIndex = -1;
   let pendingSeparator = false;
   let stop = false;
-  for await (const line of readLines(filePath)) {
-    if (stop) {
-      break;
-    }
-    while (rangeIndex < ranges.length && ranges[rangeIndex]!.end < line.lineNumber) {
-      rangeIndex += 1;
-    }
-    if (rangeIndex >= ranges.length) {
-      break;
-    }
-    const range = ranges[rangeIndex]!;
-    if (line.lineNumber < range.start) {
-      continue;
-    }
-    if (lastRangeIndex === -1) {
-      lastRangeIndex = rangeIndex;
-    } else if (lastRangeIndex !== rangeIndex) {
-      pendingSeparator = state.parts.length > 0;
-      lastRangeIndex = rangeIndex;
-    }
-    if (!appendLine(state, line.lineNumber, line.text, maxBytes, pendingSeparator)) {
-      stop = true;
-    } else {
+  await scanLines(
+    filePath,
+    lineNumber => (!stop && inAnyRange(lineNumber) ? maxBytes : 0),
+    (line) => {
+      if (stop) {
+        return false;
+      }
+      while (rangeIndex < ranges.length && ranges[rangeIndex]!.end < line.lineNumber) {
+        rangeIndex += 1;
+      }
+      if (rangeIndex >= ranges.length) {
+        return false;
+      }
+      const range = ranges[rangeIndex]!;
+      if (line.lineNumber < range.start) {
+        return true;
+      }
+      if (lastRangeIndex === -1) {
+        lastRangeIndex = rangeIndex;
+      } else if (lastRangeIndex !== rangeIndex) {
+        pendingSeparator = state.parts.length > 0;
+        lastRangeIndex = rangeIndex;
+      }
+      if (!appendLine(state, line, maxBytes, pendingSeparator)) {
+        stop = true;
+        return false;
+      }
       pendingSeparator = false;
-    }
-  }
+      return true;
+    },
+  );
 
   const hint = state.partialLine && state.lastLine !== undefined
     ? `Line ${state.lastLine} is longer than maxBytes (${maxBytes}); raise maxBytes to read it in full.`

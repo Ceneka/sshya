@@ -5,12 +5,12 @@ import path from 'path';
 import type { Connection } from '../database';
 import { ByteCapture } from './capture';
 import { executeSshCommand } from '../connection/run';
-import { redactSecrets } from './secrets';
 import {
   OUTPUT_ID_RE,
   cleanupSpills,
   clearOutputs,
   createOutputSpill,
+  generateOutputId,
   getSpillDir,
   getSpillMaxBytes,
   getSpillTtlSeconds,
@@ -199,6 +199,7 @@ describe('lazy spill', () => {
       reuse: false,
       maxOutputBytes: 20,
       outputMode: 'headtail',
+      spill: true,
     });
 
     expect(result.ok).toBe(true);
@@ -227,6 +228,7 @@ describe('lazy spill', () => {
       reuse: false,
       maxOutputBytes: 20,
       outputMode: 'headtail',
+      spill: true,
     });
 
     expect(result.ok).toBe(true);
@@ -237,7 +239,7 @@ describe('lazy spill', () => {
     expect(fs.existsSync(process.env.SSHYA_SPILL_DIR!)).toBe(false);
   });
 
-  test('redacts secret values in the saved spill before exposing its id', async () => {
+  test('does not create a spill when the run uses secrets', async () => {
     process.env.SSHYA_SPILL_DIR = path.join(tempDir, `secrets-${counter}`);
     process.env.SSHYA_SSH_BIN = writeExecSsh('spill-secrets.sh');
     const secret = 'super-secret-token-9876';
@@ -249,6 +251,7 @@ describe('lazy spill', () => {
         reuse: false,
         maxOutputBytes: 64,
         outputMode: 'headtail',
+        spill: true,
         secrets: [{ name: 'TOKEN', value: secret }],
       },
     );
@@ -256,21 +259,33 @@ describe('lazy spill', () => {
     expect(result.ok).toBe(true);
     expect(result.stdoutTruncated).toBe(true);
     expect(result.secretsRedacted).toBe(true);
-    expect(result.outputId).toMatch(OUTPUT_ID_RE);
+    expect(result.outputId).toBeUndefined();
+    expect(result.hint).toBeUndefined();
     expect(result.stdout).not.toContain(secret);
     expect(result.stdout).toContain('[REDACTED:TOKEN]');
+    expect(result.stdout).not.toContain('read_output');
+    expect(fs.existsSync(process.env.SSHYA_SPILL_DIR!)).toBe(false);
+  });
 
-    const dir = process.env.SSHYA_SPILL_DIR!;
-    const spillFile = fs.readFileSync(path.join(dir, `${result.outputId}.stdout`), 'utf8');
-    expect(spillFile).not.toContain(secret);
-    expect(spillFile).toContain('[REDACTED:TOKEN]');
-    expect(spillFile.split('\n')).toHaveLength(401);
-    const metaRaw = fs.readFileSync(path.join(dir, `${result.outputId}.json`), 'utf8');
-    expect(metaRaw).not.toContain(secret);
-    expect(metaRaw).not.toContain('padding');
-    // Sanity: redaction is the same helper used for inline captures.
-    expect(redactSecrets(`x${secret}y`, [{ name: 'TOKEN', value: secret }]).text)
-      .toBe('x[REDACTED:TOKEN]y');
+  test('spill is opt-in: a capture run without spill option writes nothing', async () => {
+    process.env.SSHYA_SPILL_DIR = path.join(tempDir, `optin-${counter}`);
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'no-spill.sh',
+      "awk 'BEGIN { for (i = 0; i < 500; i++) printf \"x\" }'",
+    );
+
+    const result = await executeSshCommand(connection, 'big', {
+      reuse: false,
+      maxOutputBytes: 20,
+      outputMode: 'headtail',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.stdoutTruncated).toBe(true);
+    expect(result.outputId).toBeUndefined();
+    expect(result.hint).toBeUndefined();
+    expect(result.stdout).not.toContain('read_output');
+    expect(fs.existsSync(process.env.SSHYA_SPILL_DIR!)).toBe(false);
   });
 
   test('cleans expired outputs on the next spill', () => {
@@ -317,17 +332,166 @@ describe('lazy spill', () => {
     const dir = path.join(tempDir, `size-${counter}`);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     for (const [id, ageSeconds] of [['ooldest0001', 30], ['omiddle0001', 20], ['onewest0001', 10]] as const) {
-      const full = path.join(dir, `${id}.stdout`);
-      fs.writeFileSync(full, 'x'.repeat(60));
       const date = new Date(Date.now() - ageSeconds * 1000);
-      fs.utimesSync(full, date, date);
+      for (const file of [`${id}.stdout`, `${id}.json`]) {
+        const full = path.join(dir, file);
+        fs.writeFileSync(full, file.endsWith('.json') ? '' : 'x'.repeat(60));
+        fs.utimesSync(full, date, date);
+      }
     }
 
     cleanupSpills(dir, 0, 130);
 
     expect(fs.existsSync(path.join(dir, 'ooldest0001.stdout'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'ooldest0001.json'))).toBe(false);
     expect(fs.existsSync(path.join(dir, 'omiddle0001.stdout'))).toBe(true);
     expect(fs.existsSync(path.join(dir, 'onewest0001.stdout'))).toBe(true);
+  });
+
+  test('cleanup keeps another process in-flight spill and removes old orphans only', () => {
+    const dir = path.join(tempDir, `inflight-${counter}`);
+    const finished = createOutputSpill('old', {
+      dir,
+      maxBytes: 1000,
+      maxTotalBytes: 1024 * 1024,
+      ttlSeconds: 0,
+    })!;
+    const finishedCapture = new ByteCapture({ maxBytes: 10, spill: finished.stream('stdout') });
+    finishedCapture.write('a'.repeat(60));
+    const finishedId = finished.finish(finishMeta(finishedCapture)).outputId!;
+
+    const inFlight = createOutputSpill('live', {
+      dir,
+      maxBytes: 1000,
+      maxTotalBytes: 1024 * 1024,
+      ttlSeconds: 0,
+    })!;
+    const inFlightCapture = new ByteCapture({ maxBytes: 10, spill: inFlight.stream('stdout') });
+    inFlightCapture.write('b'.repeat(60));
+    const inFlightId = inFlight.stream('stdout').outputId!;
+    expect(fs.existsSync(path.join(dir, `${inFlightId}.json`))).toBe(false);
+
+    // A third spill with a tiny cap trims finalized groups only; the in-flight
+    // group has no meta yet and must survive.
+    const trigger = createOutputSpill('new', {
+      dir,
+      maxBytes: 1000,
+      maxTotalBytes: 80,
+      ttlSeconds: 0,
+    })!;
+    const triggerCapture = new ByteCapture({ maxBytes: 10, spill: trigger.stream('stdout') });
+    triggerCapture.write('c'.repeat(30));
+    const triggerId = trigger.stream('stdout').outputId!;
+
+    expect(fs.existsSync(path.join(dir, `${finishedId}.stdout`))).toBe(false);
+    expect(fs.existsSync(path.join(dir, `${finishedId}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(dir, `${inFlightId}.stdout`))).toBe(true);
+    expect(fs.existsSync(path.join(dir, `${triggerId}.stdout`))).toBe(true);
+
+    inFlight.finish(finishMeta(inFlightCapture));
+    trigger.finish(finishMeta(triggerCapture));
+
+    const oldOrphan = path.join(dir, 'oold000001.stdout');
+    const youngOrphan = path.join(dir, 'oyoung0001.stdout');
+    fs.writeFileSync(oldOrphan, 'old');
+    fs.writeFileSync(youngOrphan, 'young');
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(oldOrphan, old, old);
+
+    cleanupSpills(dir, 0, 1024 * 1024);
+
+    expect(fs.existsSync(oldOrphan)).toBe(false);
+    expect(fs.existsSync(youngOrphan)).toBe(true);
+    expect(fs.existsSync(path.join(dir, `${inFlightId}.json`))).toBe(true);
+    expect(fs.existsSync(path.join(dir, `${triggerId}.json`))).toBe(true);
+  });
+
+  test('a failed stdout spill is scoped out of that stream marker and the hint', async () => {
+    process.env.SSHYA_SPILL_DIR = path.join(tempDir, `stdout-fail-${counter}`);
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'both-streams.sh',
+      "i=0; while [ $i -lt 200 ]; do printf 'out %04d padding padding\\n' \"$i\"; printf 'err %04d padding padding\\n' \"$i\" >&2; i=$((i+1)); done",
+    );
+    const originalOpen = fs.openSync;
+    let failedStdout = false;
+    (fs as unknown as { openSync: (...args: unknown[]) => unknown }).openSync = (
+      filePath: unknown,
+      flags?: unknown,
+      mode?: unknown,
+    ) => {
+      if (!failedStdout && typeof filePath === 'string' && filePath.endsWith('.stdout') && flags === 'wx') {
+        failedStdout = true;
+        const error = new Error('forced stdout open failure') as NodeJS.ErrnoException;
+        error.code = 'EACCES';
+        throw error;
+      }
+      return (originalOpen as (...args: unknown[]) => unknown).call(fs, filePath, flags, mode);
+    };
+    try {
+      const result = await executeSshCommand(connection, 'both', {
+        reuse: false,
+        maxOutputBytes: 40,
+        stderrMaxOutputBytes: 40,
+        outputMode: 'headtail',
+        spill: true,
+      });
+
+      expect(failedStdout).toBe(true);
+      expect(result.ok).toBe(true);
+      expect(result.stdoutTruncated).toBe(true);
+      expect(result.stderrTruncated).toBe(true);
+      expect(result.outputId).toMatch(OUTPUT_ID_RE);
+      const id = result.outputId!;
+      expect(result.stdout).not.toContain('read_output');
+      expect(result.stderr).toContain(`read_output id=${id}`);
+      expect(result.hint).toContain('read_output');
+      expect(result.hint).toContain('saved: stderr');
+      expect(result.hint).not.toContain('saved: stdout');
+      const dir = process.env.SSHYA_SPILL_DIR!;
+      expect(fs.existsSync(path.join(dir, `${id}.stdout`))).toBe(false);
+      expect(fs.existsSync(path.join(dir, `${id}.stderr`))).toBe(true);
+      expect(fs.existsSync(path.join(dir, `${id}.json`))).toBe(true);
+    } finally {
+      (fs as unknown as { openSync: typeof fs.openSync }).openSync = originalOpen;
+    }
+  });
+
+  test('disables spilling when the default parent is a symlink or not a directory', async () => {
+    const runtime = path.join(tempDir, `unsafe-runtime-${counter}`);
+    const target = path.join(tempDir, `unsafe-target-${counter}`);
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    const base = path.join(runtime, `sshya-${uid}`);
+    fs.mkdirSync(runtime, { recursive: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.symlinkSync(target, base, 'dir');
+    delete process.env.SSHYA_SPILL_DIR;
+    process.env.XDG_RUNTIME_DIR = runtime;
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'unsafe-spill.sh',
+      "awk 'BEGIN { for (i = 0; i < 500; i++) printf \"x\" }'",
+    );
+
+    const result = await executeSshCommand(connection, 'big', {
+      reuse: false,
+      maxOutputBytes: 20,
+      outputMode: 'headtail',
+      spill: true,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.stdoutTruncated).toBe(true);
+    expect(result.outputId).toBeUndefined();
+    expect(result.hint).toBeUndefined();
+    expect(result.stdout).not.toContain('read_output');
+    expect(fs.existsSync(path.join(target, 'out'))).toBe(false);
+
+    fs.unlinkSync(base);
+    fs.writeFileSync(base, 'not a directory');
+    const spill = createOutputSpill('web')!;
+    const capture = new ByteCapture({ maxBytes: 5, spill: spill.stream('stdout') });
+    capture.write('0123456789');
+    expect(spill.finish(finishMeta(capture))).toEqual({});
+    expect(capture.text()).not.toContain('read_output');
   });
 });
 
@@ -345,6 +509,20 @@ describe('spill store helpers', () => {
 
     process.env.SSHYA_SPILL_DIR = path.join(tempDir, 'custom-out');
     expect(getSpillDir()).toBe(path.join(tempDir, 'custom-out'));
+  });
+
+  test('generates at least 10 random base36 characters', () => {
+    const originalNow = Date.now;
+    Date.now = () => 0;
+    try {
+      const first = generateOutputId();
+      const second = generateOutputId();
+      expect(first).toMatch(/^o0[a-z0-9]{12}$/);
+      expect(second).toMatch(/^o0[a-z0-9]{12}$/);
+      expect(first).not.toBe(second);
+    } finally {
+      Date.now = originalNow;
+    }
   });
 
   test('lists outputs newest first and clears them', () => {

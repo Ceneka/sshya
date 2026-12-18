@@ -14,7 +14,12 @@ import { acquireWarmSlot, type WarmSlotHandle } from '../helpers/warm';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
 import { installSignalForwarding } from '../helpers/signals';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
-import { buildRemoteCommandLine, buildSshArgs, type HostKeyChecking } from '../helpers/ssh';
+import {
+  buildRemoteCommandLine,
+  buildSshArgs,
+  resolveWarmConnectTimeoutMs,
+  type HostKeyChecking,
+} from '../helpers/ssh';
 import {
   SecretError,
   encodeSecretsHeader,
@@ -60,8 +65,9 @@ export interface RunOptions {
   captureStdoutBytes?: boolean;
   /**
    * Save the full stream locally when the capture truncates it and return an
-   * `outputId` (default true). Callers that never surface the id (MCP file
-   * tools with their own paging) pass false so no orphan spill is written.
+   * `outputId` (default false). Opt-in for callers that surface the id (CLI
+   * `run --json`, MCP `run_command`/`run_on_many`, `grep_remote`). Runs with
+   * secrets never create a spill.
    */
   spill?: boolean;
   /** Bytes to send to the remote command's stdin. */
@@ -202,6 +208,7 @@ export const executeSshCommand = async (
   const reuse = reuseEnabled(options.reuse);
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
   const connectTimeoutSeconds = options.connectTimeout ?? 10;
+  const socketPath = controlSocketPath(connection);
 
   const args = buildSshArgs(connection, {
     tty: options.tty,
@@ -216,7 +223,9 @@ export const executeSshCommand = async (
     args.push(remoteCommand);
   }
 
-  const outputSpill = mode === 'capture' && options.spill !== false
+  // Spill is opt-in and disabled when secrets are present: a saved copy could
+  // hold the secret value in a prefix that straddles SSHYA_SPILL_MAX.
+  const outputSpill = mode === 'capture' && options.spill === true && secrets.length === 0
     ? createOutputSpill(connection.alias)
     : undefined;
   const stdoutCapture = mode === 'capture'
@@ -253,24 +262,46 @@ export const executeSshCommand = async (
   let warmHandle: WarmSlotHandle | undefined;
   let remainingTimeoutMs = timeoutMs;
   if (reuse && args.includes('ControlMaster=auto')) {
-    const slot = await acquireWarmSlot(controlSocketPath(connection), {
+    const slot = await acquireWarmSlot(socketPath, {
       reuse: true,
-      connectTimeoutMs: connectTimeoutSeconds * 1000,
+      connectTimeoutMs: resolveWarmConnectTimeoutMs(options.connectTimeout),
       timeoutMs,
       ...(options.signal ? { signal: options.signal } : {}),
     });
     warmHandle = slot.handle;
     const waitedMs = slot.waitedMs;
     const exceededCallTimeout = timeoutMs !== undefined && timeoutMs - waitedMs <= 0;
+    if (slot.aborted) {
+      warmHandle?.release();
+      return {
+        ok: false,
+        alias: connection.alias,
+        command,
+        remoteCommand,
+        target: `${connection.user}@${connection.host}:${connection.port ?? '22'}`,
+        cwd: options.cwd !== false ? connection.remote_path : undefined,
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        ...(keepStdoutBytes ? { stdoutBuffer: Buffer.alloc(0) } : {}),
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        stdoutLines: 0,
+        stderrLines: 0,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+        durationMs: Date.now() - startedAt,
+        timeoutMs: timeoutMs ?? null,
+        reused: false,
+        errorKind: 'cancelled',
+        hint: 'The command was cancelled before it started.',
+      };
+    }
     if (slot.timedOut || exceededCallTimeout) {
       warmHandle?.release();
       const stderr = `[sshya] timed out after ${timeoutMs} ms\n`;
-      const failure = classifySshError(stderr, {
-        timedOut: true,
-        exitCode: null,
-        timeoutMs,
-        connectTimeoutSeconds: options.connectTimeout,
-      });
       return {
         ok: false,
         alias: connection.alias,
@@ -290,11 +321,12 @@ export const executeSshCommand = async (
         stdoutTruncated: false,
         stderrTruncated: false,
         timedOut: true,
-        remoteMayStillRun: true,
+        remoteMayStillRun: false,
         durationMs: Date.now() - startedAt,
         timeoutMs: timeoutMs ?? null,
         reused: false,
-        ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+        errorKind: 'timeout',
+        hint: `Timed out after ${timeoutMs} ms waiting for the pooled SSH connection to another call's login; the command was not started. Raise \`timeoutMs\` (MCP) or \`--timeout\` (CLI), or pass \`reuse: false\` / \`--no-reuse\`.`,
       };
     }
     remainingTimeoutMs = timeoutMs === undefined ? undefined : Math.max(0, timeoutMs - waitedMs);
@@ -439,17 +471,17 @@ export const executeSshCommand = async (
       const stderrBytes = stderrCapture.totalBytes;
       const stdoutLines = stdoutCapture?.lineCount ?? 0;
       const stderrLines = stderrCapture.lineCount;
-      // Finalize (close, redact, write meta) before rendering markers so the
-      // outputId in the marker only appears when the saved copy is readable.
+      // Finalize (close, write meta) before rendering markers so the
+      // outputId in a marker only appears when that stream's copy is readable.
       const spillSummary = outputSpill?.finish({
         exitCode,
         stdoutBytes,
         stderrBytes,
         stdoutLines,
         stderrLines,
-      }, secrets) ?? {};
+      }) ?? {};
       const rawStdout = stdoutCapture?.text() ?? '';
-      const rawStderr = stripControlSocketNoise(stderrCapture.text());
+      const rawStderr = stripControlSocketNoise(stderrCapture.text(), socketPath);
       const stdoutTruncated = stdoutCapture?.truncated ?? false;
       const stderrTruncated = stderrCapture.truncated;
       const ok = exitCode === 0 && !timedOut;
@@ -479,10 +511,13 @@ export const executeSshCommand = async (
         stderr = stderrResult.text;
         secretsRedacted = stdoutResult.redacted || stderrResult.redacted;
       }
-      const outputId = spillSummary.outputId;
+      const spilledStreams = outputSpill?.persistedStreams() ?? [];
+      const outputId = spillSummary.outputId && spilledStreams.length > 0
+        ? spillSummary.outputId
+        : undefined;
       let hint = failure?.hint;
       if (outputId) {
-        const retrieval = `Output was truncated; use read_output with grep or offset on outputId ${outputId} instead of re-running the command.`
+        const retrieval = `Output was truncated; use read_output with grep or offset on outputId ${outputId} (saved: ${spilledStreams.join(', ')}) instead of re-running the command.`
           + (spillSummary.spillTruncated ? ' The saved copy was capped at SSHYA_SPILL_MAX.' : '');
         hint = hint ? `${hint} ${retrieval}` : retrieval;
       }
@@ -650,6 +685,8 @@ export async function runConnectionPrompt(
       // JSON capture defaults to head+tail; a terminal run streams stdout and
       // only keeps stderr, so its old head behavior is irrelevant there.
       ...(runOptions.outputMode === undefined ? { outputMode: json ? 'headtail' : 'head' } : {}),
+      // CLI `run --json` surfaces outputId (and stdoutPath/stderrPath).
+      ...(mode === 'capture' ? { spill: true } : {}),
       ...(forwardStdin ? { stdinStream: process.stdin } : {}),
       // The CLI owns the terminal: relay Ctrl+C / SIGTERM to the detached ssh
       // client instead of leaving it (and the remote command) running.

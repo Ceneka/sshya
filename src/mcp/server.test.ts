@@ -12,8 +12,10 @@ import {
   replaceConnections,
   upsertConnection,
 } from '../database';
+import { controlSocketPath } from '../helpers/control';
+import { warmMarkerPath } from '../helpers/warm';
 import { createMcpPolicy, parseAliasList, resolveMcpPolicy } from './policy';
-import { createMcpServer, type McpServerOptions } from './server';
+import { compactRunResult, createMcpServer, type McpServerOptions } from './server';
 
 type JsonResult<T> = {
   isError: boolean;
@@ -1290,6 +1292,159 @@ describe('MCP SSH policy flags', () => {
       expect(result.data.hint).toContain('may still be running');
     });
   });
+
+  test('a timeout waiting at the warm gate reports the command was not started', async () => {
+    const controlDir = path.join(tempDir, `${storeCounter}-gate-timeout-${Date.now()}`);
+    const previousControl = process.env.SSHYA_CONTROL_DIR;
+    const previousReuse = process.env.SSHYA_REUSE;
+    const spawnMarker = path.join(tempDir, `${storeCounter}-gate-timeout-spawned`);
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      delete process.env.SSHYA_REUSE;
+      fs.mkdirSync(controlDir, { recursive: true, mode: 0o700 });
+      const connection = { id: 0, alias: 'web', user: 'tester', host: 'web.example.test', port: '22' };
+      fs.writeFileSync(
+        warmMarkerPath(controlSocketPath(connection)),
+        JSON.stringify({ pid: process.pid, at: Date.now(), nonce: 'other' }),
+      );
+      process.env.SSHYA_SSH_BIN = writeScript('ssh-gate-timeout.sh', `printf ran > '${spawnMarker}'`);
+      seed([{ alias: 'web' }]);
+
+      await withServer({}, async (client) => {
+        const result = await callJson<{
+          ok: boolean;
+          timedOut?: boolean;
+          remoteMayStillRun?: boolean;
+          errorKind?: string;
+          hint?: string;
+        }>(client, 'run_command', {
+          alias: 'web',
+          command: 'true',
+          timeoutMs: 120,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.data.ok).toBe(false);
+        expect(result.data.timedOut).toBe(true);
+        expect(result.data.errorKind).toBe('timeout');
+        expect(result.data.remoteMayStillRun).not.toBe(true);
+        expect(result.data.hint).toContain('waiting for the pooled SSH connection');
+        expect(result.data.hint).toContain('was not started');
+        expect(result.data.hint).not.toContain('may still be running');
+
+        const verbose = await callJson<{
+          timedOut?: boolean;
+          remoteMayStillRun?: boolean;
+          hint?: string;
+        }>(client, 'run_command', {
+          alias: 'web',
+          command: 'true',
+          timeoutMs: 120,
+          verbose: true,
+        });
+        expect(verbose.data.timedOut).toBe(true);
+        expect(verbose.data.remoteMayStillRun).toBe(false);
+        expect(verbose.data.hint).not.toContain('may still be running');
+        expect(fs.existsSync(spawnMarker)).toBe(false);
+      });
+    } finally {
+      if (previousControl === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControl;
+      }
+      if (previousReuse === undefined) {
+        delete process.env.SSHYA_REUSE;
+      } else {
+        process.env.SSHYA_REUSE = previousReuse;
+      }
+      fs.rmSync(controlDir, { recursive: true, force: true });
+    }
+  });
+
+  test('copy_file respects a pre-spawn timeout without remoteMayStillRun', async () => {
+    const controlDir = path.join(tempDir, `${storeCounter}-copy-gate-timeout-${Date.now()}`);
+    const previousControl = process.env.SSHYA_CONTROL_DIR;
+    const previousReuse = process.env.SSHYA_REUSE;
+    const spawnMarker = path.join(tempDir, `${storeCounter}-copy-gate-spawned`);
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      delete process.env.SSHYA_REUSE;
+      fs.mkdirSync(controlDir, { recursive: true, mode: 0o700 });
+      const connection = { id: 0, alias: 'web', user: 'tester', host: 'web.example.test', port: '22' };
+      fs.writeFileSync(
+        warmMarkerPath(controlSocketPath(connection)),
+        JSON.stringify({ pid: process.pid, at: Date.now(), nonce: 'other' }),
+      );
+      process.env.SSHYA_SCP_BIN = writeScript(
+        'scp-gate-timeout.sh',
+        [
+          'if [ "$#" -eq 1 ] && [ "$1" = "-s" ]; then',
+          "  printf 'scp: unknown option -- s\\nusage: scp [-346ABCOpqRrTv] [-c cipher] source ... target\\n' >&2",
+          '  exit 1',
+          'fi',
+          `printf ran > '${spawnMarker}'`,
+        ].join('\n'),
+      );
+      seed([{ alias: 'web' }]);
+
+      await withServer({}, async (client) => {
+        const result = await callJson<{
+          ok?: boolean;
+          timedOut?: boolean;
+          remoteMayStillRun?: boolean;
+          hint?: string;
+        }>(client, 'copy_file', {
+          alias: 'web',
+          source: '/tmp/local',
+          destination: '/tmp/remote',
+          direction: 'upload',
+          timeoutMs: 120,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.data.timedOut).toBe(true);
+        expect(result.data.remoteMayStillRun).not.toBe(true);
+        expect(result.data.hint).toContain('waiting for the pooled SSH connection');
+        expect(result.data.hint).toContain('was not started');
+        expect(result.data.hint).not.toContain('may still be running');
+        expect(fs.existsSync(spawnMarker)).toBe(false);
+      });
+    } finally {
+      if (previousControl === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControl;
+      }
+      if (previousReuse === undefined) {
+        delete process.env.SSHYA_REUSE;
+      } else {
+        process.env.SSHYA_REUSE = previousReuse;
+      }
+      fs.rmSync(controlDir, { recursive: true, force: true });
+    }
+  });
+
+  test('compactRunResult keeps the pre-spawn timeout hint and omits remoteMayStillRun', () => {
+    const preSpawn = compactRunResult({
+      ok: false,
+      timedOut: true,
+      remoteMayStillRun: false,
+      hint: 'Timed out after 50 ms waiting for the pooled SSH connection to another call\'s login; the command was not started.',
+    });
+    expect(preSpawn).toEqual({
+      ok: false,
+      timedOut: true,
+      hint: 'Timed out after 50 ms waiting for the pooled SSH connection to another call\'s login; the command was not started.',
+    });
+    expect(preSpawn.remoteMayStillRun).toBeUndefined();
+
+    const normal = compactRunResult({
+      ok: false,
+      timedOut: true,
+      hint: 'timed out',
+    });
+    expect(normal.remoteMayStillRun).toBe(true);
+    expect(String(normal.hint)).toContain('may still be running');
+  });
 });
 
 describe('MCP secrets', () => {
@@ -1621,6 +1776,43 @@ describe('MCP output spill', () => {
       expect(noStderr.isError).toBe(true);
       expect(noStderr.data.errorKind).toBe('output_not_found');
     });
+  });
+
+  test('run_command with secretFiles creates no local spill', async () => {
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'ssh-secret-spill.sh',
+      'for last; do :; done\nexec sh -c "$last"',
+    );
+    const secretFile = path.join(tempDir, `${storeCounter}-secret-spill.txt`);
+    const secret = 'top-secret-spill-value';
+    fs.writeFileSync(secretFile, `${secret}\n`);
+    seed([{ alias: 'web' }]);
+
+    await withServer({}, async (client) => {
+      const run = await callJson<{
+        ok: boolean;
+        stdoutTruncated?: boolean;
+        outputId?: string;
+        hint?: string;
+        secretsRedacted?: boolean;
+        stdout?: string;
+      }>(client, 'run_command', {
+        alias: 'web',
+        command: 'i=0; while [ $i -lt 400 ]; do printf "%s padding %04d\\n" "$TOKEN" "$i"; i=$((i+1)); done; true',
+        secretFiles: { TOKEN: secretFile },
+        maxOutputBytes: 64,
+        reuse: false,
+      });
+      expect(run.isError).toBe(false);
+      expect(run.data.ok).toBe(true);
+      expect(run.data.stdoutTruncated).toBe(true);
+      expect(run.data.secretsRedacted).toBe(true);
+      expect(run.data.outputId).toBeUndefined();
+      expect(run.data.hint).toBeUndefined();
+      expect(run.data.stdout).not.toContain(secret);
+      expect(run.data.stdout).not.toContain('read_output');
+    });
+    expect(fs.existsSync(process.env.SSHYA_SPILL_DIR!)).toBe(false);
   });
 
   test('read_output works in read-only and lock-store modes and enforces the alias allowlist', async () => {

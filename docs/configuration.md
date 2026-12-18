@@ -12,7 +12,7 @@ This reference lists every environment variable, where sshya stores its files, a
 | `SSHYA_CONTROL_PERSIST` | `300` | Seconds a pooled master stays alive |
 | `SSHYA_CONTROL_DIR` | `$XDG_RUNTIME_DIR/sshya-<uid>/pool` | Socket directory |
 | `SSHYA_MAX_OUTPUT` | `16384` | Default CLI/JSON per-stream capture cap (supports `64k`); MCP caps are separate |
-| `SSHYA_SPILL` | on | `0` disables saving full output from truncated captures |
+| `SSHYA_SPILL` | on | `0` disables saving full output from truncated captures (CLI `run --json`, MCP `run_command`/`run_on_many`, `grep_remote`; runs with secrets never spill) |
 | `SSHYA_SPILL_DIR` | `$XDG_RUNTIME_DIR/sshya-<uid>/out` | Directory for saved truncated outputs (0600 in 0700) |
 | `SSHYA_SPILL_MAX` | `64m` | Per-stream cap on the saved spill copy (then `spillTruncated: true`) |
 | `SSHYA_SPILL_TTL` | `86400` | Seconds before saved outputs are cleaned up (`0` disables age cleanup) |

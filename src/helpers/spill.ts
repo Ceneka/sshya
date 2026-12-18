@@ -3,7 +3,6 @@ import fs from 'fs';
 import path from 'path';
 import { parseByteSize, type CaptureSpill } from './capture';
 import { getRuntimeBaseDir } from './control';
-import { redactSecrets, type SecretValue } from './secrets';
 
 /**
  * Lazy spill storage for truncated captured output.
@@ -26,7 +25,6 @@ export type SpillStreamKind = 'stdout' | 'stderr';
 
 export const OUTPUT_ID_RE = /^o[a-z0-9]{6,32}$/;
 
-const ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
 const STREAM_FILE_RE = /^(o[a-z0-9]{6,32})\.(stdout|stderr|json)$/;
 
 export interface OutputMeta {
@@ -82,14 +80,22 @@ export const getSpillTtlSeconds = (): number => {
 
 export const isValidOutputId = (id: string): boolean => OUTPUT_ID_RE.test(id);
 
-export const generateOutputId = (): string => {
-  const bytes = randomBytes(6);
-  let suffix = '';
-  for (const byte of bytes) {
-    suffix += ID_ALPHABET[byte % ID_ALPHABET.length];
+/** 12 uniform base36 characters (2^64 / 36^12 ≈ 3.9, so rejection accepts ~25%). */
+const RANDOM_SUFFIX_LENGTH = 12;
+const RANDOM_SUFFIX_SPACE = 36n ** BigInt(RANDOM_SUFFIX_LENGTH);
+
+const randomBase36 = (): string => {
+  for (;;) {
+    const bytes = randomBytes(8);
+    const value = BigInt(`0x${bytes.toString('hex')}`);
+    if (value < RANDOM_SUFFIX_SPACE) {
+      return value.toString(36).padStart(RANDOM_SUFFIX_LENGTH, '0');
+    }
   }
-  return `o${Date.now().toString(36)}${suffix}`;
 };
+
+export const generateOutputId = (): string =>
+  `o${Date.now().toString(36)}${randomBase36()}`;
 
 export const spillPaths = (id: string): { meta: string; stdout: string; stderr: string } => {
   const dir = getSpillDir();
@@ -103,15 +109,36 @@ export const spillPaths = (id: string): { meta: string; stdout: string; stderr: 
 const currentUid = (): number | undefined =>
   typeof process.getuid === 'function' ? process.getuid() : undefined;
 
-const ensureSpillDir = (dir: string): void => {
-  const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // Spills can hold sensitive output and may live under a shared temp dir:
-  // refuse a symlink or a directory owned by someone else instead of writing.
+const assertOwnedRealDir = (dir: string, label: string): void => {
   const stat = fs.lstatSync(dir);
   const uid = currentUid();
   if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) {
-    throw new Error(`Refusing spill directory ${dir}: not a directory owned by the current user`);
+    throw new Error(`Refusing ${label} ${dir}: not a directory owned by the current user`);
   }
+};
+
+const ensureSpillDir = (dir: string): void => {
+  // The default location sits under the shared runtime temp dir, whose
+  // `sshya-<uid>` parent must not be a symlink or owned by someone else.
+  const override = process.env.SSHYA_SPILL_DIR?.trim();
+  const parent = path.dirname(dir);
+  if (!override) {
+    try {
+      assertOwnedRealDir(parent, 'spill parent directory');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+    }
+  }
+  const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Spills can hold sensitive output and may live under a shared temp dir:
+  // refuse a symlink or a directory owned by someone else instead of writing.
+  assertOwnedRealDir(dir, 'spill directory');
+  if (!override) {
+    assertOwnedRealDir(parent, 'spill parent directory');
+  }
+  const stat = fs.lstatSync(dir);
   if (created !== undefined || (stat.mode & 0o777) !== 0o700) {
     fs.chmodSync(dir, 0o700);
   }
@@ -227,7 +254,7 @@ export const cleanupSpills = (
 ): void => {
   try {
     const names = fs.readdirSync(dir);
-    const groups = new Map<string, { mtimeMs: number; size: number; files: string[] }>();
+    const groups = new Map<string, { mtimeMs: number; size: number; files: string[]; hasMeta: boolean }>();
     for (const name of names) {
       const match = STREAM_FILE_RE.exec(name);
       if (!match?.[1]) {
@@ -243,10 +270,13 @@ export const cleanupSpills = (
       if (!stat.isFile()) {
         continue;
       }
-      const group = groups.get(id) ?? { mtimeMs: 0, size: 0, files: [] };
+      const group = groups.get(id) ?? { mtimeMs: 0, size: 0, files: [], hasMeta: false };
       group.mtimeMs = Math.max(group.mtimeMs, stat.mtimeMs);
       group.size += stat.size;
       group.files.push(name);
+      if (match[2] === 'json') {
+        group.hasMeta = true;
+      }
       groups.set(id, group);
     }
 
@@ -262,11 +292,22 @@ export const cleanupSpills = (
     };
 
     const now = Date.now();
-    if (ttlSeconds > 0) {
-      for (const [id, group] of [...groups]) {
-        if (id !== keepId && now - group.mtimeMs > ttlSeconds * 1000) {
+    // A group without `<id>.json` is still being written (or its writer
+    // crashed). Only reclaim no-meta groups after a full hour; younger ones
+    // may belong to another process's in-flight spill.
+    const ORPHAN_NO_META_MS = 60 * 60 * 1000;
+    for (const [id, group] of [...groups]) {
+      if (id === keepId) {
+        continue;
+      }
+      if (!group.hasMeta) {
+        if (now - group.mtimeMs > ORPHAN_NO_META_MS) {
           removeGroup(id, group);
         }
+        continue;
+      }
+      if (ttlSeconds > 0 && now - group.mtimeMs > ttlSeconds * 1000) {
+        removeGroup(id, group);
       }
     }
 
@@ -278,7 +319,7 @@ export const cleanupSpills = (
       return;
     }
     const oldestFirst = [...groups.entries()]
-      .filter(([id]) => id !== keepId)
+      .filter(([id, group]) => id !== keepId && group.hasMeta)
       .sort((left, right) => left[1].mtimeMs - right[1].mtimeMs);
     for (const [id, group] of oldestFirst) {
       if (total <= maxTotalBytes) {
@@ -380,12 +421,12 @@ export class OutputSpill {
         self.appendStream(kind, chunk);
       },
       get outputId(): string | undefined {
-        return self.publicId();
+        return self.publicIdFor(kind);
       },
     };
   }
 
-  finish(meta: OutputSpillFinishMeta, secrets: readonly SecretValue[] = []): OutputSpillSummary {
+  finish(meta: OutputSpillFinishMeta): OutputSpillSummary {
     if (this.finalized) {
       return this.summary();
     }
@@ -401,27 +442,6 @@ export class OutputSpill {
     }
 
     const id = this.id;
-    // Spilled files must never retain a secret value; redact before exposing
-    // the id so an agent can only read the scrubbed copy.
-    if (secrets.length > 0) {
-      try {
-        for (const state of this.streams.values()) {
-          if (!state.fileCreated) {
-            continue;
-          }
-          const raw = fs.readFileSync(state.path, 'utf8');
-          const result = redactSecrets(raw, secrets);
-          if (result.redacted) {
-            writeAtomically(state.path, result.text);
-          }
-        }
-      } catch {
-        this.removeAllFiles();
-        this.finalId = undefined;
-        return {};
-      }
-    }
-
     const payload: OutputMeta = {
       id,
       alias: this.alias,
@@ -454,11 +474,31 @@ export class OutputSpill {
       : {};
   }
 
-  private publicId(): string | undefined {
-    if (this.finalized) {
-      return this.finalId;
+  /** Streams whose full spill file was persisted for the finalized id. */
+  persistedStreams(): SpillStreamKind[] {
+    if (!this.id || (this.finalized && !this.finalId)) {
+      return [];
     }
-    return this.id && this.anyFilesCreated() ? this.id : undefined;
+    const streams: SpillStreamKind[] = [];
+    for (const kind of ['stdout', 'stderr'] as const) {
+      if (this.streams.get(kind)?.fileCreated) {
+        streams.push(kind);
+      }
+    }
+    return streams;
+  }
+
+  private publicIdFor(kind: SpillStreamKind): string | undefined {
+    if (this.finalized) {
+      if (!this.finalId) {
+        return undefined;
+      }
+      return this.streams.get(kind)?.fileCreated ? this.finalId : undefined;
+    }
+    if (!this.id) {
+      return undefined;
+    }
+    return this.streams.get(kind)?.fileCreated ? this.id : undefined;
   }
 
   private anyFilesCreated(): boolean {
@@ -521,7 +561,6 @@ export class OutputSpill {
     state.path = path.join(this.dir, `${id}.${kind}`);
     try {
       const fd = fs.openSync(state.path, 'wx', 0o600);
-      fs.fchmodSync(fd, 0o600);
       state.fd = fd;
       state.fileCreated = true;
       state.written = 0;

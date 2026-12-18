@@ -18,12 +18,14 @@
  * detected at runtime where it is the only practical option.
  */
 import { randomUUID } from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { getConnectionByAlias, recordConnectionsUsageAsync, type Connection } from '../database';
 import { isTransportErrorKind } from '../helpers/errors';
 import { quoteRemotePath, quoteShellArg } from '../helpers/shell';
+import { spillPaths } from '../helpers/spill';
 import { resolveMcpHostKeyChecking } from '../helpers/ssh';
 import { aliasNotFound } from './aliasErrors';
 import type { McpPolicy } from './policy';
@@ -284,7 +286,7 @@ const runRemote = async (
     timeoutMs: DEFAULT_TIMEOUT_MS,
     maxOutputBytes: options.maxOutputBytes,
     captureStdoutBytes: options.captureStdoutBytes,
-    spill: options.spill ?? false,
+    ...(options.spill === true ? { spill: true } : {}),
     reuse: true,
     // MCP defaults to first-contact trust (TOFU) unless the operator set a stricter env policy.
     hostKeyChecking: resolveMcpHostKeyChecking(),
@@ -1017,12 +1019,19 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       const matches = lines
         .slice(0, maximum)
         .map(line => line.replace(/^\.\//, ''));
+      // Only a stdout spill is useful for grep results; a stderr-only spill or
+      // a failed stdout file must not hand back an unusable id.
+      const stdoutOutputId = result.outputId
+        && result.stdoutTruncated
+        && fs.existsSync(spillPaths(result.outputId).stdout)
+        ? result.outputId
+        : undefined;
       return ok({
         ok: true,
         matches,
         truncated: result.stdoutTruncated || lines.length > maximum,
         // The full match list when stdout itself was cut: page it with read_output.
-        ...(result.outputId ? { outputId: result.outputId } : {}),
+        ...(stdoutOutputId ? { outputId: stdoutOutputId } : {}),
       });
     },
   );

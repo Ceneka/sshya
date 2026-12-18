@@ -195,11 +195,11 @@ sshya output clear
 ```
 
 Over MCP, call `read_output` with that id (`grep`, `offset`/`limit`, or `tail`)
-instead of running the command again. Small outputs never touch disk; saved
-outputs live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (mode 0600, 24h default
-TTL via `SSHYA_SPILL_TTL`, 64 MiB per stream via `SSHYA_SPILL_MAX`), respect the
-alias allowlist, and are secret-redacted like captured output. Set
-`SSHYA_SPILL=0` to disable spilling.
+instead of running the command again. Small outputs never touch disk; runs that
+use secrets never spill to disk. Saved outputs live under
+`$XDG_RUNTIME_DIR/sshya-<uid>/out` (mode 0600, 24h default TTL via
+`SSHYA_SPILL_TTL`, 64 MiB per stream via `SSHYA_SPILL_MAX`) and respect the
+alias allowlist. Set `SSHYA_SPILL=0` to disable spilling.
 
 ## Features
 

@@ -12,7 +12,11 @@ import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/er
 import { acquireWarmSlot, type WarmSlotHandle } from '../helpers/warm';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { installSignalForwarding } from '../helpers/signals';
-import { buildSshOptionArgs, type HostKeyChecking } from '../helpers/ssh';
+import {
+    buildSshOptionArgs,
+    resolveWarmConnectTimeoutMs,
+    type HostKeyChecking,
+} from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
 import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 
@@ -51,6 +55,7 @@ export interface CopyResult {
     stdout: string;
     stderr: string;
     timedOut: boolean;
+    remoteMayStillRun?: boolean;
     durationMs: number;
     errorKind?: SshErrorKind;
     hint?: string;
@@ -370,21 +375,35 @@ export const executeCopy = async (
     const timeoutMs = clampTimeoutMs(options.timeoutMs);
     const reuse = reuseEnabled(options.reuse ?? true);
 
+    const socketPath = controlSocketPath(connection);
     let warmHandle: WarmSlotHandle | undefined;
     let remainingTimeoutMs = timeoutMs;
     if (reuse && args.includes('ControlMaster=auto')) {
-        const slot = await acquireWarmSlot(controlSocketPath(connection), {
+        const slot = await acquireWarmSlot(socketPath, {
             reuse: true,
-            connectTimeoutMs: 10_000,
+            connectTimeoutMs: resolveWarmConnectTimeoutMs(10),
             timeoutMs,
             ...(options.signal ? { signal: options.signal } : {}),
         });
         warmHandle = slot.handle;
         const waitedMs = slot.waitedMs;
         const exceededCallTimeout = timeoutMs !== undefined && timeoutMs - waitedMs <= 0;
+        if (slot.aborted) {
+            warmHandle?.release();
+            return {
+                ok: false,
+                alias: connection.alias,
+                exitCode: null,
+                stdout: '',
+                stderr: '',
+                timedOut: false,
+                durationMs: Date.now() - startedAt,
+                errorKind: 'cancelled',
+                hint: 'The transfer was cancelled before it started.',
+            };
+        }
         if (slot.timedOut || exceededCallTimeout) {
             warmHandle?.release();
-            const failure = classifySshError('', { timedOut: true, timeoutMs });
             return {
                 ok: false,
                 alias: connection.alias,
@@ -392,8 +411,10 @@ export const executeCopy = async (
                 stdout: '',
                 stderr: '',
                 timedOut: true,
+                remoteMayStillRun: false,
                 durationMs: Date.now() - startedAt,
-                ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+                errorKind: 'timeout',
+                hint: `Timed out after ${timeoutMs} ms waiting for the pooled SSH connection to another call's login; the command was not started. Raise \`timeoutMs\` (MCP) or \`--timeout\` (CLI), or pass \`reuse: false\` / \`--no-reuse\`.`,
             };
         }
         remainingTimeoutMs = timeoutMs === undefined ? undefined : Math.max(0, timeoutMs - waitedMs);
@@ -476,7 +497,7 @@ export const executeCopy = async (
             if (forceKillTimer) clearTimeout(forceKillTimer);
             uninstallSignals?.();
             const ok = exitCode === 0 && !timedOut;
-            const stderr = stripControlSocketNoise(stderrCapture.text());
+            const stderr = stripControlSocketNoise(stderrCapture.text(), socketPath);
             const failure = spawnError
                 ? spawnFailure(spawnError)
                 // scp exits 1 for nearly every failure, including connection

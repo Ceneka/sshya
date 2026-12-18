@@ -7,6 +7,8 @@ import { Readable } from 'stream';
 import { DEFAULT_RUN_TIMEOUT_MS, executeSshCommand, resolveRunTimeoutMs } from './run';
 import { MAX_TIMEOUT_MS } from '../helpers/timer';
 import { SecretError } from '../helpers/secrets';
+import { controlSocketPath } from '../helpers/control';
+import { warmMarkerPath } from '../helpers/warm';
 import type { Connection } from '../database';
 
 const connection: Connection = {
@@ -139,16 +141,28 @@ describe('executeSshCommand', () => {
     expect(result.truncation).toBeUndefined();
   });
 
-  test('strips only the exact OpenSSH ControlSocket race warning from captured stderr', async () => {
-    process.env.SSHYA_SSH_BIN = writeScript(
-      'mux-warning.sh',
-      "printf 'keep this\\nControlSocket /tmp/pool/deadbeef already exists, disabling multiplexing\\nkeep that\\n' >&2; printf ok",
-    );
+  test('strips only the exact OpenSSH ControlSocket race warning for this connection from captured stderr', async () => {
+    const controlDir = path.join(tempDir, 'strip-control');
+    const previousControlDir = process.env.SSHYA_CONTROL_DIR;
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      const socketPath = controlSocketPath(connection);
+      process.env.SSHYA_SSH_BIN = writeScript(
+        'mux-warning.sh',
+        `printf 'keep this\\nControlSocket ${socketPath} already exists, disabling multiplexing\\nControlSocket /tmp/pool/other already exists, disabling multiplexing\\nkeep that\\n' >&2; printf ok`,
+      );
 
-    const result = await executeSshCommand(connection, 'true', { reuse: false });
+      const result = await executeSshCommand(connection, 'true', { reuse: false });
 
-    expect(result.ok).toBe(true);
-    expect(result.stderr).toBe('keep this\nkeep that\n');
+      expect(result.ok).toBe(true);
+      expect(result.stderr).toBe('keep this\nControlSocket /tmp/pool/other already exists, disabling multiplexing\nkeep that\n');
+    } finally {
+      if (previousControlDir === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControlDir;
+      }
+    }
   });
 
   test('leader removes its warm marker when ssh exits, and reuse-off skips the gate', async () => {
@@ -395,6 +409,77 @@ describe('executeSshCommand', () => {
     expect(result.ok).toBe(true);
     expect(result.timedOut).toBe(false);
     expect(result.timeoutMs).toBe(MAX_TIMEOUT_MS);
+  });
+});
+
+describe('executeSshCommand warm gate outcomes', () => {
+  const withControlDir = async (name: string, run: () => Promise<void>) => {
+    const controlDir = path.join(tempDir, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const previousControlDir = process.env.SSHYA_CONTROL_DIR;
+    const previousReuse = process.env.SSHYA_REUSE;
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      delete process.env.SSHYA_REUSE;
+      fs.mkdirSync(controlDir, { recursive: true, mode: 0o700 });
+      const socketPath = controlSocketPath(connection);
+      fs.writeFileSync(
+        warmMarkerPath(socketPath),
+        JSON.stringify({ pid: process.pid, at: Date.now(), nonce: 'other' }),
+      );
+      await run();
+    } finally {
+      if (previousControlDir === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControlDir;
+      }
+      if (previousReuse === undefined) {
+        delete process.env.SSHYA_REUSE;
+      } else {
+        process.env.SSHYA_REUSE = previousReuse;
+      }
+      fs.rmSync(controlDir, { recursive: true, force: true });
+    }
+  };
+
+  test('a timeout waiting at the gate reports the command was not started', async () => {
+    const spawnMarker = path.join(tempDir, 'gate-timeout-spawned');
+    process.env.SSHYA_SSH_BIN = writeScript('gate-timeout-ssh.sh', `printf ran > '${spawnMarker}'`);
+    await withControlDir('gate-timeout', async () => {
+      const result = await executeSshCommand(connection, 'true', {
+        timeoutMs: 120,
+        reuse: true,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.timedOut).toBe(true);
+      expect(result.remoteMayStillRun).toBe(false);
+      expect(result.errorKind).toBe('timeout');
+      expect(result.hint).toContain('waiting for the pooled SSH connection');
+      expect(result.hint).toContain('was not started');
+      expect(result.hint).not.toContain('may still be running');
+      expect(fs.existsSync(spawnMarker)).toBe(false);
+    });
+  });
+
+  test('an aborted wait does not spawn ssh and reports cancelled', async () => {
+    const spawnMarker = path.join(tempDir, 'gate-abort-spawned');
+    process.env.SSHYA_SSH_BIN = writeScript('gate-abort-ssh.sh', `printf ran > '${spawnMarker}'`);
+    await withControlDir('gate-abort', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const result = await executeSshCommand(connection, 'true', {
+        timeoutMs: 5000,
+        reuse: true,
+        signal: controller.signal,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.timedOut).toBe(false);
+      expect(result.errorKind).toBe('cancelled');
+      expect(result.hint).toContain('cancelled');
+      expect(fs.existsSync(spawnMarker)).toBe(false);
+    });
   });
 });
 
