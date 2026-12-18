@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e1b4b"/>
+      <stop offset="1" stop-color="#5b21b6"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" rx="88" fill="url(#bg)"/>
+  <!-- prompt chevron -->
+  <polyline points="112,138 186,200 112,262" fill="none" stroke="#ffffff" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- cursor -->
+  <rect x="214" y="244" width="86" height="32" rx="16" fill="#5eead4"/>
+  <!-- agent spark -->
+  <path d="M292 92 C296 118 306 128 332 132 C306 136 296 146 292 172 C288 146 278 136 252 132 C278 128 288 118 292 92 Z" fill="#5eead4"/>
+</svg>
