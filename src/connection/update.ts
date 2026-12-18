@@ -1,10 +1,9 @@
 import chalk from '../lib/color';
 import { getConnectionByAlias, updateConnection, type Connection } from '../database';
 import { cancelPrompt, confirmPostSaveTest, isPromptCancellation } from '../helpers/promptCancel';
-import { selectAlias } from '../helpers/selectAlias';
-import { errorKindOf, jsonEnabled, printJson } from '../output';
+import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
+import { commandErrorPayload, errorKindOf, hintOf, jsonEnabled, printJson } from '../output';
 import { InvalidConnectionInputError, isValidPortValue, loadConnectionSchema } from '../schema';
-import { isStoreError } from '../storeError';
 import { summarizeTestResult, testConnection, type TestResult } from './test';
 
 export interface UpdateOptions {
@@ -98,7 +97,9 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
     if (!process.stdin.isTTY) {
       const message = 'Alias is required when stdin is not a TTY.';
       if (json) {
-        printJson({ ok: false, error: message });
+        printJson(commandErrorPayload(message, 'invalid_input', {
+          hint: 'Pass an alias, or run this command in an interactive terminal.',
+        }));
       } else {
         console.error(chalk.red(message));
         console.error(chalk.grey('Usage: sshya update <alias> [--user u] [--host h] [--port p] [--key path] [--remote-path path] [--new-alias name]'));
@@ -108,22 +109,34 @@ export async function updateConnectionPrompt(alias?: string, options: UpdateOpti
     alias = await selectAlias('Select a connection to edit');
   }
 
-  const existing = getConnectionByAlias(alias);
-  if (!existing) {
+  const lookup = await resolveAliasForCommand(alias, { json, interactive: false });
+  if (!lookup.ok) {
     if (json) {
-      printJson({ ok: false, error: `Alias not found: ${alias}` });
+      printJson(commandErrorPayload(`Alias not found: ${alias}`, 'alias_not_found', {
+        suggestions: lookup.suggestions,
+        hint: lookup.hint,
+      }));
     } else {
       console.error(chalk.red(`Alias not found: ${alias}`));
+      if (lookup.suggestions.length > 0) {
+        console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+      }
+      if (lookup.hint) {
+        console.error(chalk.grey(`Hint: ${lookup.hint}`));
+      }
     }
     process.exitCode = 1;
     return;
   }
+  const existing = lookup.connection;
 
   if (!hasUpdates(options)) {
     if (!process.stdin.isTTY) {
       const message = 'No changes supplied. Pass at least one update flag.';
       if (json) {
-        printJson({ ok: false, error: message });
+        printJson(commandErrorPayload(message, 'invalid_input', {
+          hint: 'Pass at least one update flag, e.g. sshya update <alias> --port 2222.',
+        }));
       } else {
         console.error(chalk.red(message));
         console.error(chalk.grey('Example: sshya update my-server --port 2222 --json'));
@@ -285,18 +298,16 @@ const saveUpdate = async (
     return { connection, renamed };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const errorKind = errorKindOf(err);
+    const errorKind = errorKindOf(err) ?? 'unknown';
+    const hint = hintOf(err) ?? (errorKind === 'already_exists'
+      ? 'Choose another --new-alias or update the existing connection.'
+      : undefined);
     if (json) {
-      printJson({
-        ok: false,
-        error: message,
-        ...(errorKind ? { errorKind } : {}),
-        ...(isStoreError(err) && err.hint ? { hint: err.hint } : {}),
-      });
+      printJson(commandErrorPayload(message, errorKind, { hint }));
     } else {
       console.error(chalk.red(message));
-      if (isStoreError(err) && err.hint) {
-        console.error(chalk.grey(err.hint));
+      if (hint) {
+        console.error(chalk.grey(`Hint: ${hint}`));
       }
     }
     process.exitCode = 1;

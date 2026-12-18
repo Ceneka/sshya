@@ -1,8 +1,6 @@
 import chalk from "../lib/color";
-import os from "os";
 import { getConnections } from "../database";
-import { buildSshArgs, formatShellCommand } from "../helpers/ssh";
-import { buildRemoteCommand } from "../helpers/shell";
+import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand } from "../helpers/ssh";
 import { jsonEnabled, printJson } from "../output";
 
 export async function listConnectionsPrompt(options?: { oneline?: boolean; names?: boolean; json?: boolean }) {
@@ -26,70 +24,13 @@ export async function listConnectionsPrompt(options?: { oneline?: boolean; names
             connections = connections.sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0));
         }
 
-        // Pre-compute constants outside the loop
-        const TAB = '\t';
-        const SPACE = ' ';
-        const DASH_I = '-i';
-        const DASH_P = '-p';
-        const DASH_T = '-t';
-        const SINGLE_QUOTE = "'";
-        const ESCAPED_QUOTE = "'\\''";
-
-        // Cache home directory for path expansion
-        const homeDir = os.homedir();
-
-        // Pre-compute user@host combinations to avoid string concatenation in loop
-        const userHostCache = new Map<string, string>();
         for (const c of connections) {
-            userHostCache.set(c.alias, `${c.user}@${c.host}`);
-        }
-
-        for (const c of connections) {
-            // Use cached user@host
-            const userHost = userHostCache.get(c.alias)!;
-
+            // Same complete, shell-quoted command as `print` / interactiveSshCommand.
+            const command = formatShellCommand('ssh', buildInteractiveSshArgs(c));
             if (options?.names) {
-                console.log(c.alias + TAB + userHost);
+                console.log(`${c.alias}\t${command}`);
             } else {
-                // Simple args-only format (even faster)
-                const args: string[] = [];
-
-                if (c.key_path) {
-                    let expandedKeyPath = c.key_path;
-                    if (expandedKeyPath.startsWith('~')) {
-                        if (expandedKeyPath === '~') {
-                            expandedKeyPath = homeDir;
-                        } else if (expandedKeyPath.startsWith('~/')) {
-                            expandedKeyPath = homeDir + expandedKeyPath.slice(1);
-                        }
-                    }
-
-                    const needsEscaping = expandedKeyPath.includes(SINGLE_QUOTE);
-                    const quotedKey = needsEscaping
-                        ? SINGLE_QUOTE + expandedKeyPath.replace(/'/g, ESCAPED_QUOTE) + SINGLE_QUOTE
-                        : SINGLE_QUOTE + expandedKeyPath + SINGLE_QUOTE;
-
-                    args.push(DASH_I, quotedKey);
-                }
-
-                if (c.port) {
-                    args.push(DASH_P, String(c.port));
-                }
-
-                args.push(DASH_T);
-                args.push(userHost);
-
-                if (c.remote_path) {
-                    const remoteCommand = buildRemoteCommand({
-                        remotePath: String(c.remote_path),
-                        postCommand: 'exec "$SHELL" -l',
-                    });
-                    if (remoteCommand) {
-                        args.push(remoteCommand);
-                    }
-                }
-
-                console.log(args.join(SPACE));
+                console.log(command);
             }
         }
 

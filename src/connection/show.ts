@@ -1,7 +1,7 @@
 import chalk from '../lib/color';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand } from '../helpers/ssh';
-import { jsonEnabled, printJson } from '../output';
+import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 
 export interface ShowOptions {
   json?: boolean;
@@ -13,11 +13,13 @@ export async function showConnectionPrompt(alias?: string, options: ShowOptions 
   if (!alias) {
     if (!process.stdin.isTTY) {
       const message = 'Alias is required when stdin is not a TTY.';
+      const hint = 'Pass an alias, or run this command in an interactive terminal.';
       if (json) {
-        printJson({ ok: false, error: message });
+        printJson(commandErrorPayload(message, 'invalid_input', { hint }));
       } else {
         console.error(chalk.red(message));
         console.error(chalk.grey('Usage: sshya show <alias> [--json]'));
+        console.error(chalk.grey('Pass an alias, or run this command in an interactive terminal.'));
       }
       process.exit(1);
     }
@@ -28,19 +30,17 @@ export async function showConnectionPrompt(alias?: string, options: ShowOptions 
 
   if (!lookup.ok) {
     if (json) {
-      printJson({
-        ok: false,
-        error: `Alias not found: ${alias}`,
+      printJson(commandErrorPayload(`Alias not found: ${alias}`, 'alias_not_found', {
         suggestions: lookup.suggestions,
-        ...(lookup.hint ? { hint: lookup.hint } : {}),
-      });
+        hint: lookup.hint,
+      }));
     } else {
       console.error(chalk.red(`Alias not found: ${alias}`));
       if (lookup.suggestions.length > 0) {
         console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
       }
       if (lookup.hint) {
-        console.error(chalk.grey(`Hint: ${lookup.hint}.`));
+        console.error(chalk.grey(`Hint: ${lookup.hint}`));
       }
     }
     process.exitCode = 1;

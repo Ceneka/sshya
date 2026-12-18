@@ -49,6 +49,15 @@ export interface ConnectionLink {
   deviceKey?: string;
 }
 
+/** Thrown when an alias collision would overwrite another stored entry. */
+export class AlreadyExistsError extends Error {
+  readonly errorKind = 'already_exists';
+  constructor(alias: string) {
+    super(`Connection with alias "${alias}" already exists.`);
+    this.name = 'AlreadyExistsError';
+  }
+}
+
 /** Thrown when a local mutation targets a field owned by the linked store. */
 export class LinkedConnectionError extends Error {
   readonly errorKind = 'linked_connection';
@@ -1001,7 +1010,7 @@ export const addConnection = (
   const normalizedAlias = alias.trim();
   return mutateStore(connections => {
     if (connections.some(connection => connection.alias === normalizedAlias)) {
-      throw new Error(`Connection with alias "${normalizedAlias}" already exists.`);
+      throw new AlreadyExistsError(normalizedAlias);
     }
     const newConnection = buildConnection(connections, {
       alias,
@@ -1076,7 +1085,7 @@ export const updateConnection = (
       throw new Error('Alias cannot be empty.');
     }
     if (normalizedAlias !== alias && connections.some(existing => existing.alias === normalizedAlias)) {
-      throw new Error(`Connection with alias "${normalizedAlias}" already exists.`);
+      throw new AlreadyExistsError(normalizedAlias);
     }
 
     const nextKeyPath = expandHomePath(normalizeOptionalString(newKeyPath));
@@ -1148,7 +1157,7 @@ export const upsertConnection = (
     }
 
     if (!overwrite) {
-      throw new Error(`Connection with alias "${wantedAlias}" already exists. Use overwrite/--force to replace it.`);
+      throw new AlreadyExistsError(wantedAlias);
     }
 
     const existing: Connection = { ...connections[index]! };

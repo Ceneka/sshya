@@ -1,9 +1,8 @@
 import chalk from "../lib/color";
-import { expandHomePath, getConnectionByAlias, recordConnectionUsage } from "../database";
+import { recordConnectionUsage } from "../database";
 import { buildInteractiveSshArgs, buildSshArgs, formatShellCommand } from "./ssh";
-import { buildRemoteCommand } from "./shell";
-import { jsonEnabled, printJson } from "../output";
-import { syncLinkForAliasMiss } from "./selectAlias";
+import { commandErrorPayload, jsonEnabled, printJson } from "../output";
+import { resolveAliasForCommand } from "./selectAlias";
 
 export interface PrintOptions {
   json?: boolean;
@@ -12,48 +11,39 @@ export interface PrintOptions {
 export async function printConnectionsPrompt(alias?: string, options: PrintOptions = {}) {
   const json = jsonEnabled(options.json);
   if (!alias) {
+    const message = 'Alias is required';
     if (json) {
-      printJson({ ok: false, error: 'Alias is required' });
+      printJson(commandErrorPayload(message, 'invalid_input', {
+        hint: 'Pass an alias: sshya print <alias>',
+      }));
     } else {
-      console.error(chalk.red('Alias is required'));
+      console.error(chalk.red(message));
+      console.error(chalk.grey('Usage: sshya print <alias> [--json]'));
     }
     process.exit(1);
   }
-  let connection = getConnectionByAlias(alias);
-  if (!connection && await syncLinkForAliasMiss()) {
-    connection = getConnectionByAlias(alias);
-  }
-  if (!connection) {
+  const lookup = await resolveAliasForCommand(alias, { json });
+  if (!lookup.ok) {
+    const message = `Alias not found: ${alias}`;
     if (json) {
-      printJson({ ok: false, error: `Alias not found: ${alias}` });
+      printJson(commandErrorPayload(message, 'alias_not_found', {
+        suggestions: lookup.suggestions,
+        hint: lookup.hint,
+      }));
     } else {
-      console.error(chalk.red('Alias not found'));
+      console.error(chalk.red(message));
+      if (lookup.suggestions.length > 0) {
+        console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+      }
+      if (lookup.hint) {
+        console.error(chalk.grey(`Hint: ${lookup.hint}`));
+      }
     }
     process.exit(1);
   }
+  const connection = lookup.connection;
   // Record usage when connection is accessed via print (used by fzf)
-  recordConnectionUsage(alias);
-  const parts: string[] = [];
-  if (connection.key_path) {
-    const expandedKeyPath = expandHomePath(String(connection.key_path));
-    const quotedKey = `'${String(expandedKeyPath).replace(/'/g, "'\\''")}'`;
-    parts.push('-i', quotedKey);
-  }
-  if (connection.port) {
-    parts.push('-p', String(connection.port));
-  }
-  // Always add -t for interactive terminal allocation (required for fzf integration)
-  parts.push('-t');
-  parts.push(`${connection.user}@${connection.host}`);
-  if (connection.remote_path) {
-    const remoteCommand = buildRemoteCommand({
-      remotePath: String(connection.remote_path),
-      postCommand: 'exec "$SHELL" -l',
-    });
-    if (remoteCommand) {
-      parts.push(remoteCommand);
-    }
-  }
+  recordConnectionUsage(connection.alias);
 
   if (json) {
     const sshArgs = buildSshArgs(connection);
@@ -68,5 +58,7 @@ export async function printConnectionsPrompt(alias?: string, options: PrintOptio
     return;
   }
 
-  console.log(parts.join(' '));
+  // Complete, shell-quoted command (same as interactiveSshCommand) so it is
+  // copy-pasteable and safe inside `eval "$(sshya print web)"`.
+  console.log(formatShellCommand('ssh', buildInteractiveSshArgs(connection)));
 }

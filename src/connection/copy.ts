@@ -8,7 +8,7 @@ import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { installSignalForwarding } from '../helpers/signals';
 import { buildSshOptionArgs, type HostKeyChecking } from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
-import { jsonEnabled, printJson } from '../output';
+import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 
 export interface CopyOptions {
     download?: boolean;
@@ -508,7 +508,9 @@ export async function copyConnectionPrompt(
     if (!source || !destination) {
         const message = 'Source and destination are required';
         if (json) {
-            printJson({ ok: false, error: message });
+            printJson(commandErrorPayload(message, 'invalid_input', {
+                hint: 'Usage: sshya copy [alias] <source> <destination> (use --download for remote to local)',
+            }));
         } else {
             console.error(chalk.red(message));
             console.error(chalk.grey('Usage: sshya copy [alias] <source> <destination>'));
@@ -521,7 +523,9 @@ export async function copyConnectionPrompt(
         if (!process.stdin.isTTY) {
             const message = 'Alias is required when stdin is not a TTY.';
             if (json) {
-                printJson({ ok: false, error: message });
+                printJson(commandErrorPayload(message, 'invalid_input', {
+                    hint: 'Pass an alias, or run this command in an interactive terminal.',
+                }));
             } else {
                 console.error(chalk.red(message));
                 console.error(chalk.grey('Usage: sshya copy [alias] <source> <destination>'));
@@ -534,15 +538,17 @@ export async function copyConnectionPrompt(
     const lookup = await resolveAliasForCommand(alias, { json });
     if (!lookup.ok) {
         if (json) {
-            printJson({
-                ok: false,
-                error: `Alias not found: ${alias}`,
+            printJson(commandErrorPayload(`Alias not found: ${alias}`, 'alias_not_found', {
                 suggestions: lookup.suggestions,
-            });
+                hint: lookup.hint,
+            }));
         } else {
             console.error(chalk.red(`Alias not found: ${alias}`));
             if (lookup.suggestions.length > 0) {
                 console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+            }
+            if (lookup.hint) {
+                console.error(chalk.grey(`Hint: ${lookup.hint}`));
             }
         }
         process.exit(1);

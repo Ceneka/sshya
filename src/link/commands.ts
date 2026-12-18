@@ -35,21 +35,34 @@ const failLink = (json: boolean, err: unknown): void => {
     ? err.errorKind
     : isStoreError(err)
       ? err.errorKind
-      : 'link_error';
+      : err && typeof err === 'object' && typeof (err as { errorKind?: unknown }).errorKind === 'string'
+        ? (err as { errorKind: string }).errorKind
+        : 'link_error';
   const hint = err instanceof LinkFetchError
     ? err.hint
     : isStoreError(err)
       ? err.hint
-      : undefined;
+      : err && typeof err === 'object' && typeof (err as { hint?: unknown }).hint === 'string'
+        ? (err as { hint: string }).hint
+        : undefined;
   if (json) {
     printJson({ ok: false, errorKind, error: message, ...(hint ? { hint } : {}) });
   } else {
     console.error(chalk.red(message));
     if (hint) {
-      console.error(chalk.grey(hint));
+      console.error(chalk.grey(`Hint: ${hint}`));
     }
   }
   process.exitCode = 1;
+};
+
+const linkInputError = (message: string, hint?: string): Error => {
+  const err = new Error(message) as Error & { errorKind: string; hint?: string };
+  err.errorKind = 'invalid_input';
+  if (hint) {
+    err.hint = hint;
+  }
+  return err;
 };
 
 const LINK_LOCK_WAIT_MS = 15_000;
@@ -126,7 +139,10 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
   const previous = readStoredLinkConfig();
   const targetUrl = (url ?? previous?.url)?.trim().replace(/\/+$/, '');
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-    failLink(json, new Error('A lazybackup URL starting with http:// or https:// is required.'));
+    failLink(json, linkInputError(
+      'A lazybackup URL starting with http:// or https:// is required.',
+      'Pass it as `sshya link set <url>` or set SSHYA_LINK_URL.',
+    ));
     return;
   }
 
@@ -135,7 +151,10 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
     const stdinToken = await readStdin();
     // An empty pipe (typo, `pass` cancelled) must never erase the stored token.
     if (!stdinToken) {
-      failLink(json, new Error('--token-stdin received no token on stdin; the stored token was left unchanged.'));
+      failLink(json, linkInputError(
+        '--token-stdin received no token on stdin; the stored token was left unchanged.',
+        'Check that the command piping the token writes it to stdout.',
+      ));
       return;
     }
     token = stdinToken;
@@ -145,7 +164,10 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
   if (options.ttl !== undefined) {
     const ttl = Number(options.ttl);
     if (!Number.isFinite(ttl) || ttl < 0) {
-      failLink(json, new Error('--ttl expects a non-negative number of seconds (0 disables auto-sync).'));
+      failLink(json, linkInputError(
+        '--ttl expects a non-negative number of seconds (0 disables auto-sync).',
+        'Pass 0 to disable auto-sync, or a positive number of seconds.',
+      ));
       return;
     }
     ttlSeconds = ttl;
@@ -166,7 +188,10 @@ export async function linkSetCommand(url: string | undefined, options: LinkSetOp
     ...((options.authorize ?? previous?.authorizeKeys) === false ? { authorizeKeys: false } : {}),
   };
   if (Boolean(config.cfAccessClientId) !== Boolean(config.cfAccessClientSecret)) {
-    failLink(json, new Error('--cf-client-id and --cf-client-secret must be set together.'));
+    failLink(json, linkInputError(
+      '--cf-client-id and --cf-client-secret must be set together.',
+      'Pass both flags for the Cloudflare Access service token.',
+    ));
     return;
   }
   await withLinkLock(json, async () => {
@@ -410,6 +435,15 @@ export async function linkRevokeCommand(options: LinkRevokeOptions = {}): Promis
     if (json) {
       printJson({
         ok,
+        ...(!ok
+          ? {
+              error: failed[0]?.error
+                ?? (unrevoked.length > 0
+                  ? `Key could not be revoked from ${unrevoked.length} server(s).`
+                  : `Key revocation did not reach ${skipped.length} server(s).`),
+              errorKind: failed[0]?.errorKind ?? 'link_error',
+            }
+          : {}),
         authorizeKeys: false,
         authorizeKeysEffective,
         revoked,
@@ -572,12 +606,15 @@ export async function linkKeyCommand(query: string | undefined, keyPath: string 
   let mappedPath: string | undefined;
   if (!options.unset) {
     if (!keyPath) {
-      failLink(json, new Error('A local key path is required (or pass --unset).'));
+      failLink(json, linkInputError('A local key path is required (or pass --unset).', 'Pass the path to the private key file.'));
       return;
     }
     const resolved = expandHomePath(keyPath.trim()) ?? keyPath;
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      failLink(json, new Error(`Key file not found: ${resolved}`));
+      failLink(json, Object.assign(new Error(`Key file not found: ${resolved}`), {
+        errorKind: 'io_error',
+        hint: 'Check the key path and permissions.',
+      }));
       return;
     }
     mappedPath = resolved;

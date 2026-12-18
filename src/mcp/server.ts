@@ -187,10 +187,7 @@ type RunLike = {
 /** A timeout only stops waiting locally; the remote command is not aborted. */
 const timeoutHint = (hint: string | undefined): string => {
   const caveat = 'sshya stopped waiting locally; the remote command may still be running.';
-  // errors.ts still says "aborted by sshya"; MCP must not claim the remote work
-  // stopped, so drop that sentence and keep the actionable remainder.
-  const rest = hint?.replace(/The command was aborted by sshya[^.]*\.\s*/i, '').trim();
-  return rest ? `${caveat} ${rest}` : caveat;
+  return hint && /may still be running/i.test(hint) ? hint : (hint ? `${caveat} ${hint}` : caveat);
 };
 
 /**

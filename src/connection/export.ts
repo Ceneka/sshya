@@ -1,7 +1,7 @@
 import chalk from '../lib/color';
 import fs from 'fs';
 import { getConnections } from '../database';
-import { errorMessage, jsonEnabled, printJson } from '../output';
+import { commandErrorPayload, errorMessage, jsonEnabled, printJson } from '../output';
 
 export interface ExportOptions {
     json?: boolean;
@@ -21,7 +21,9 @@ export const exportConnectionsPrompt = (file: string = 'sshm-export.json', optio
 
     if (connections.length === 0) {
         if (json) {
-            printJson({ ok: false, error: 'No connections to export.', errorKind: 'no_connections' });
+            printJson(commandErrorPayload('No connections to export.', 'no_connections', {
+                hint: 'Add connections first with `sshya add <alias> <user@host>`.',
+            }));
         } else {
             console.error(chalk.yellow('No connections to export.'));
         }
@@ -33,7 +35,9 @@ export const exportConnectionsPrompt = (file: string = 'sshm-export.json', optio
     } catch (err) {
         const message = `Could not write ${file}: ${errorMessage(err)}`;
         if (json) {
-            printJson({ ok: false, error: message, errorKind: 'io_error' });
+            printJson(commandErrorPayload(message, 'io_error', {
+                hint: 'Check the destination path and permissions, or choose another file.',
+            }));
         } else {
             console.error(chalk.red(message));
         }

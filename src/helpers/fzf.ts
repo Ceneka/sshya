@@ -2,6 +2,7 @@ import chalk from '../lib/color';
 import { spawn } from 'child_process';
 import { connectConnectionPrompt } from '../connection/connect';
 import { getConnections } from '../database';
+import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 import { cancelPrompt } from './promptCancel';
 
 const FZF_ARGS = [
@@ -45,11 +46,16 @@ function pickAliasWithFzf(input: string): Promise<FzfSelection> {
         const child = spawn('fzf', FZF_ARGS, { stdio: ['pipe', 'pipe', 'inherit'] });
 
         child.on('error', (error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT') {
-                console.error(chalk.red('fzf is not installed. Use "s" or "sshya connect" instead.'));
-                process.exit(1);
+            const message = error.code === 'ENOENT'
+                ? 'fzf is not installed. Use "s" or "sshya connect" instead.'
+                : `Failed to start fzf: ${error.message}`;
+            if (jsonEnabled()) {
+                printJson(commandErrorPayload(message, 'missing_tool', {
+                    hint: 'Use `s` or `sshya connect` for the built-in picker.',
+                }));
+            } else {
+                console.error(chalk.red(message));
             }
-            console.error(chalk.red(`Failed to start fzf: ${error.message}`));
             process.exit(1);
         });
 
