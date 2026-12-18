@@ -268,6 +268,8 @@ interface RemoteRunOptions {
   maxOutputBytes?: number;
   /** Keep exact stdout bytes for the UTF-8 guard in replace_in_remote_file. */
   captureStdoutBytes?: boolean;
+  /** Spill a truncated stdout for read_output (only tools that return the id). */
+  spill?: boolean;
 }
 
 const runRemote = (
@@ -282,6 +284,7 @@ const runRemote = (
     timeoutMs: DEFAULT_TIMEOUT_MS,
     maxOutputBytes: options.maxOutputBytes,
     captureStdoutBytes: options.captureStdoutBytes,
+    spill: options.spill ?? false,
     reuse: true,
     // MCP defaults to first-contact trust (TOFU) unless the operator set a stricter env policy.
     hostKeyChecking: resolveMcpHostKeyChecking(),
@@ -971,6 +974,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
 
       const result = await runRemote(connection, command, {
         maxOutputBytes: 256 * 1024,
+        spill: true,
       });
 
       const stderrText = result.stderr.trim();
@@ -1017,6 +1021,8 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
         ok: true,
         matches,
         truncated: result.stdoutTruncated || lines.length > maximum,
+        // The full match list when stdout itself was cut: page it with read_output.
+        ...(result.outputId ? { outputId: result.outputId } : {}),
       });
     },
   );

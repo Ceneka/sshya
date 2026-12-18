@@ -50,6 +50,12 @@ export interface RunOptions {
    * do not pay for this buffer.
    */
   captureStdoutBytes?: boolean;
+  /**
+   * Save the full stream locally when the capture truncates it and return an
+   * `outputId` (default true). Callers that never surface the id (MCP file
+   * tools with their own paging) pass false so no orphan spill is written.
+   */
+  spill?: boolean;
   /** Bytes to send to the remote command's stdin. */
   stdin?: string | Buffer;
   /** Stream this readable into the remote command's stdin (CLI pipe mode). */
@@ -202,7 +208,9 @@ export const executeSshCommand = async (
     args.push(remoteCommand);
   }
 
-  const outputSpill = mode === 'capture' ? createOutputSpill(connection.alias) : undefined;
+  const outputSpill = mode === 'capture' && options.spill !== false
+    ? createOutputSpill(connection.alias)
+    : undefined;
   const stdoutCapture = mode === 'capture'
     ? new ByteCapture({
       maxBytes: maxOutputBytes,

@@ -100,9 +100,19 @@ export const spillPaths = (id: string): { meta: string; stdout: string; stderr: 
   };
 };
 
+const currentUid = (): number | undefined =>
+  typeof process.getuid === 'function' ? process.getuid() : undefined;
+
 const ensureSpillDir = (dir: string): void => {
   const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (created !== undefined || (fs.statSync(dir).mode & 0o777) !== 0o700) {
+  // Spills can hold sensitive output and may live under a shared temp dir:
+  // refuse a symlink or a directory owned by someone else instead of writing.
+  const stat = fs.lstatSync(dir);
+  const uid = currentUid();
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) {
+    throw new Error(`Refusing spill directory ${dir}: not a directory owned by the current user`);
+  }
+  if (created !== undefined || (stat.mode & 0o777) !== 0o700) {
     fs.chmodSync(dir, 0o700);
   }
 };
