@@ -1195,6 +1195,192 @@ describe('MCP SSH policy flags', () => {
   });
 });
 
+describe('MCP secrets', () => {
+  const execSsh = () => writeScript('ssh-secrets-exec.sh', 'for last; do :; done\nexec sh -c "$last"');
+
+  test('run_command exposes secretFiles, strips one newline, and redacts output', async () => {
+    process.env.SSHYA_SSH_BIN = execSsh();
+    seed([{ alias: 'web' }]);
+    const secretFile = path.join(tempDir, `${storeCounter}-mcp-secret.txt`);
+    fs.writeFileSync(secretFile, 'topsecret123\n');
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ ok: boolean; stdout: string; secretsRedacted?: boolean }>(
+        client,
+        'run_command',
+        {
+          alias: 'web',
+          command: 'test "$TOKEN" = topsecret123 && printf "%s" "$TOKEN"',
+          secretFiles: { TOKEN: secretFile },
+          reuse: false,
+        },
+      );
+
+      expect(result.isError).toBe(false);
+      expect(result.data.ok).toBe(true);
+      expect(result.data.stdout).toBe('[REDACTED:TOKEN]');
+      expect(result.data.secretsRedacted).toBe(true);
+      expect(JSON.stringify(result.data)).not.toContain('topsecret123');
+    });
+  });
+
+  test('run_command forwards inline stdin after the secret header', async () => {
+    process.env.SSHYA_SSH_BIN = execSsh();
+    seed([{ alias: 'web' }]);
+    const secretFile = path.join(tempDir, `${storeCounter}-stdin-secret.txt`);
+    fs.writeFileSync(secretFile, 'tok\n');
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{ ok: boolean; stdout: string; secretsRedacted?: boolean }>(
+        client,
+        'run_command',
+        {
+          alias: 'web',
+          command: 'test "$TOKEN" = tok && cat',
+          secretFiles: { TOKEN: secretFile },
+          stdin: 'payload-from-mcp',
+          reuse: false,
+        },
+      );
+
+      expect(result.isError).toBe(false);
+      expect(result.data.ok).toBe(true);
+      expect(result.data.stdout).toBe('payload-from-mcp');
+      expect(result.data.secretsRedacted).toBeUndefined();
+    });
+  });
+
+  test('run_on_many reads secretFiles once and redacts every host', async () => {
+    seed([{ alias: 'one' }, { alias: 'two' }]);
+    const secretFile = path.join(tempDir, `${storeCounter}-fleet-secret.txt`);
+    fs.writeFileSync(secretFile, 'fleet-secret\n');
+    process.env.SSHYA_TEST_SECRET_FILE = secretFile;
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-secrets-fleet.sh', [
+      'rm -f "$SSHYA_TEST_SECRET_FILE"',
+      'for last; do :; done',
+      'exec sh -c "$last"',
+    ].join('\n'));
+
+    try {
+      await withServer({}, async (client) => {
+        const result = await callJson<{
+          results: Array<{ ok: boolean; stdout?: string; secretsRedacted?: boolean }>;
+        }>(client, 'run_on_many', {
+          aliases: ['one', 'two'],
+          command: 'test "$TOKEN" = fleet-secret && printf "%s" "$TOKEN"',
+          secretFiles: { TOKEN: secretFile },
+          concurrency: 1,
+          reuse: false,
+        });
+
+        expect(result.isError).toBe(false);
+        expect(result.data.results).toHaveLength(2);
+        for (const row of result.data.results) {
+          expect(row.ok).toBe(true);
+          expect(row.stdout).toBe('[REDACTED:TOKEN]');
+          expect(row.secretsRedacted).toBe(true);
+        }
+      });
+    } finally {
+      delete process.env.SSHYA_TEST_SECRET_FILE;
+    }
+  });
+
+  test('secretFiles rejects invalid names, missing files, and tty without spawning', async () => {
+    const marker = path.join(tempDir, `${storeCounter}-secret-spawned`);
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-secrets-denied.sh', `printf ran > '${marker}'`);
+    seed([{ alias: 'web' }]);
+    const secretFile = path.join(tempDir, `${storeCounter}-valid-secret.txt`);
+    fs.writeFileSync(secretFile, 'tok\n');
+
+    await withServer({}, async (client) => {
+      const badName = await callJson<ToolError>(client, 'run_command', {
+        alias: 'web',
+        command: 'true',
+        secretFiles: { '1BAD': secretFile },
+        reuse: false,
+      });
+      expect(badName.isError).toBe(true);
+      expect(badName.data.errorKind).toBe('invalid_input');
+
+      const missingFile = path.join(tempDir, 'missing-mcp-secret.txt');
+      const missing = await callJson<ToolError>(client, 'run_on_many', {
+        aliases: ['web'],
+        command: 'true',
+        secretFiles: { TOKEN: missingFile },
+        reuse: false,
+      });
+      expect(missing.isError).toBe(true);
+      expect(missing.data.errorKind).toBe('invalid_input');
+      expect(missing.data.error).toContain(missingFile);
+
+      const ttyResult = await callJson<ToolError & { hint?: string }>(client, 'run_command', {
+        alias: 'web',
+        command: 'true',
+        tty: true,
+        secretFiles: { TOKEN: secretFile },
+        reuse: false,
+      });
+      expect(ttyResult.isError).toBe(true);
+      expect(ttyResult.data.errorKind).toBe('invalid_input');
+      expect(ttyResult.data.hint).toContain('tty');
+
+      const ttyMany = await callJson<ToolError>(client, 'run_on_many', {
+        aliases: ['web'],
+        command: 'true',
+        tty: true,
+        secretFiles: { TOKEN: secretFile },
+        reuse: false,
+      });
+      expect(ttyMany.isError).toBe(true);
+      expect(ttyMany.data.errorKind).toBe('invalid_input');
+    });
+
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  test('read-only mode refuses secretFiles on run_command and run_on_many', async () => {
+    seed([{ alias: 'web' }]);
+    const secretFile = path.join(tempDir, `${storeCounter}-readonly-secret.txt`);
+    fs.writeFileSync(secretFile, 'ro-secret\n');
+
+    await withServer({ readOnly: true }, async (client) => {
+      const single = await callJson<ToolError>(client, 'run_command', {
+        alias: 'web',
+        command: 'true',
+        secretFiles: { TOKEN: secretFile },
+        reuse: false,
+      });
+      expect(single.isError).toBe(true);
+      expect(single.data.errorKind).toBe('read_only');
+
+      const many = await callJson<ToolError>(client, 'run_on_many', {
+        aliases: ['web'],
+        command: 'true',
+        secretFiles: { TOKEN: secretFile },
+        reuse: false,
+      });
+      expect(many.isError).toBe(true);
+      expect(many.data.errorKind).toBe('read_only');
+
+      const guide = await readTextResource(client, 'sshya://guide');
+      expect(guide).toContain('secretFiles');
+    });
+  });
+
+  test('guide documents the Secrets section', async () => {
+    await withServer({}, async (client) => {
+      const guide = await readTextResource(client, 'sshya://guide');
+      expect(guide).toContain('## Secrets');
+      expect(guide).toContain('transcript');
+      expect(guide).toContain('secretFiles');
+      expect(guide).toContain('$NAME');
+      expect(guide).toContain('[REDACTED:NAME]');
+      expect(guide).toContain('tty: true');
+    });
+  });
+});
+
 describe('MCP resource notifications', () => {
   test('add_connection emits a resource update notification', async () => {
     await withServer({}, async (client) => {
@@ -1222,7 +1408,7 @@ describe('MCP tool budget', () => {
     await withServer({}, async (client) => {
       const list = await client.listTools();
       const raw = JSON.stringify(list);
-      // ~2,600 tokens at chars/4 for 17 tools (10,380 chars when set). Tool
+      // ~2,650 tokens at chars/4 for 17 tools (10,622 chars when set). Tool
       // descriptions are one short sentence and details live in sshya://guide;
       // raise this deliberately.
       expect(raw.length).toBeLessThanOrEqual(10_700);
