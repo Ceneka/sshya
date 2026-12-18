@@ -13,6 +13,9 @@ and a token-efficient CLI + MCP server built for LLM agents.
 [![MCP](https://img.shields.io/badge/MCP-server-8A2BE2)](docs/mcp.md)
 [![license](https://img.shields.io/npm/l/sshya)](LICENSE)
 
+[![Install in Cursor](https://img.shields.io/badge/Install%20in-Cursor-000000?logo=cursor&logoColor=white)](https://cursor.com/en/install-mcp?name=sshya&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInNzaHlhIiwibWNwIl19)
+[![Install in VS Code](https://img.shields.io/badge/Install%20in-VS%20Code-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sshya&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22sshya%22%2C%22mcp%22%5D%7D)
+
 ```bash
 npm install -g sshya
 ```
@@ -121,6 +124,9 @@ Add the MCP server to your client:
 ```bash
 # Claude Code
 claude mcp add sshya -- npx -y sshya mcp
+
+# Codex CLI
+codex mcp add sshya -- npx -y sshya mcp
 ```
 
 ```jsonc
@@ -140,6 +146,8 @@ Then just ask:
 
 No MCP? Agents that drive a shell can use the CLI directly:
 `sshya run web --json -- <command>`, `sshya list --json`, `sshya test web --json`.
+The [sshya Agent Skill](skills/sshya/SKILL.md) packages those rules and recipes
+for shell-capable agents.
 See [MCP server](docs/mcp.md) and [Using sshya from agents](docs/agents.md).
 
 ## Give an agent exactly what it needs

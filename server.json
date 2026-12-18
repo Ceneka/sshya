@@ -1,0 +1,68 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Ceneka/sshya",
+  "title": "sshya",
+  "description": "SSH connection manager and MCP server for running commands and editing remote files.",
+  "websiteUrl": "https://github.com/Ceneka/sshya#readme",
+  "repository": {
+    "id": "1025370290",
+    "url": "https://github.com/Ceneka/sshya",
+    "source": "github"
+  },
+  "version": "0.9.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "sshya",
+      "version": "0.9.1",
+      "runtimeHint": "npx",
+      "runtimeArguments": [
+        {
+          "type": "positional",
+          "value": "-y"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SSHYA_DB",
+          "description": "Path to the connection store (defaults to ~/.sshya/sshm.json).",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "SSHYA_MCP_ALLOW",
+          "description": "Comma-separated alias allowlist (supports simple * and ? globs).",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "SSHYA_MCP_READ_ONLY",
+          "description": "Set to 1 to remove mutating tools and refuse remote file writes and secretFiles.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "SSHYA_MCP_LOCK_STORE",
+          "description": "Set to 1 to refuse connection store mutations while allowing remote execution.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "SSHYA_HOST_KEY_CHECKING",
+          "description": "Host key policy: strict, accept-new, or ask (MCP defaults to accept-new).",
+          "format": "string",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}
