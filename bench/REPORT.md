@@ -879,18 +879,21 @@ authenticate, and 5 of 6 print
 on their own connection. CLI wall time includes six concurrent Node startups
 but the same 6 authentications.
 
-**After warm gate (fill when merged):** re-run `cd bench && bun run 07-parallel.ts`
-and replace the `<TBD>` cells; the script reports auths, disabling warnings, and
-wall ms automatically.
+**After warm gate** (`src/helpers/warm.ts`, same machine, same day). Because
+this sshd is local, wall time is noisy run to run, so both trees were measured
+back to back twice:
 
-| Surface | Wall ms after warm gate | sshd auths after | disabling after |
-| --- | ---: | ---: | ---: |
-| MCP | `<TBD after warm gate>` | `<TBD>` | `<TBD>` |
-| CLI | `<TBD after warm gate>` | `<TBD>` | `<TBD>` |
+| Surface | Wall ms before (2 runs) | Wall ms after (3 runs) | sshd auths before → after | "disabling" before → after |
+| --- | ---: | ---: | ---: | ---: |
+| MCP | 673 / 796 | 608 / 688 / 726 | 6 → **1** | 5 → **0** |
+| CLI | 792 / 955 | 728 / 806 / 807 | 5–6 → **1** | 4–5 → **0** |
 
-Expected if the gate works: 1 sshd authentication and 0 "disabling
-multiplexing" warnings per burst, with wall time close to one handshake plus
-the 300 ms command.
+The first caller authenticates; the others wait (polling every 20 ms) until its
+ControlSocket appears and then join it as multiplexed clients. Wall time is the
+same or lower, stderr is clean, and the server pays one key exchange and one
+authentication per host instead of N. Against a real remote host the
+difference grows with handshake cost (RTT × KEX round trips, plus MFA/agent
+prompts that would otherwise fire N times).
 
 ### 10.4 Many hosts: `run_on_many` vs parallel `run_command`
 
@@ -926,7 +929,7 @@ input arguments (which favors `run_on_many` only if the command is long).
 | --- | ---: | ---: | ---: | ---: | --- |
 | Raise `maxOutputBytes` to 1 MiB | 2 | 405,652 | 409,021 | 135.44 | yes |
 | Shell rerun: `grep -n 'needle-7f3a' big.log` | 2 | 114 | 3,483 | 30.94 | yes |
-| `read_output {id, grep: 'needle'}` | 2 | `<TBD after read_output>` | `<TBD>` | `<TBD>` | `<TBD>` |
+| `read_output {id, grep: 'needle'}` (merged) | 2 | 137 | 3,584 | 85.92 | yes |
 
 On main, recovering the middle of a big output means either paying **405,652
 tokens** for the full 1 MiB reply (≈120× the truncated reply, ~409k total) or
@@ -936,14 +939,14 @@ known, but it is a second remote command and requires shell/quoting knowledge;
 without a known needle the agent has to guess a pattern and risks either missing
 matches or paying for many lines.
 
-**After `read_output` (fill when merged):** this tree has no `read_output` tool
-and no `outputId` on truncated results, so the third row is skipped (the script
-prints `skip: read_output tool is not present in tools/list on this tree`).
-Re-run `cd bench && bun run 07-parallel.ts` on the merged branch; it
-auto-detects `read_output` and `outputId` and prints the calls, recovery/total
-tokens, wall ms, and found flag. Expected shape: 2 calls, first reply with an
-`outputId` plus a small `read_output` match reply, needle found, wall ms
-`<TBD after read_output>`.
+**After `read_output`:** the truncated first reply now carries an `outputId`
+and its marker names it. `read_output {id, grep: 'needle'}` returns the
+matching line with its line number from the locally saved full output for
+**137 tokens**. The agent does not need to know the file path or re-run the
+command (which may have side effects, take minutes, or print different output
+the second time), and it can page with `offset`/`tail` when it does not know
+what to grep for. That is about 3,000× cheaper than raising the cap and costs
+almost the same as a hand-written remote `grep`, without a second remote command.
 
 Reproduce this section with:
 

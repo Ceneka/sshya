@@ -4,99 +4,99 @@
     "platform": "linux",
     "bun": "1.4.4",
     "nodeCli": "node",
-    "sshd": "127.0.0.1:38481",
+    "sshd": "127.0.0.1:43723",
     "tokenizer": "gpt-tokenizer 3.x o200k_base (cl100k_base for reference)",
     "reps": 5,
     "truncationReps": 3,
     "note": "real local sshd; MCP via createMcpServer + InMemoryTransport + SDK Client; CLI via built dist/index.js"
   },
   "features": {
-    "readOutputTool": false,
-    "outputIdInTruncatedResult": false
+    "readOutputTool": true,
+    "outputIdInTruncatedResult": true
   },
   "scenario1WarmSerialVsParallel": [
     {
       "n": 1,
       "reps": 5,
-      "serialMedianMs": 243.47,
-      "parallelMedianMs": 242.46,
-      "speedup": 1,
+      "serialMedianMs": 242.44,
+      "parallelMedianMs": 245.25,
+      "speedup": 0.99,
       "serialSamplesMs": [
-        241.88,
-        244.85,
-        243.47,
-        245.61,
-        224.49
+        242.14,
+        239.08,
+        250.47,
+        243.75,
+        242.44
       ],
       "parallelSamplesMs": [
-        240.61,
-        250.42,
-        242.46,
-        242.83,
-        241.27
+        247.43,
+        233.08,
+        247.29,
+        241.93,
+        245.25
       ]
     },
     {
       "n": 4,
       "reps": 5,
-      "serialMedianMs": 987.26,
-      "parallelMedianMs": 293.09,
-      "speedup": 3.37,
+      "serialMedianMs": 1013.48,
+      "parallelMedianMs": 318.75,
+      "speedup": 3.18,
       "serialSamplesMs": [
-        979.77,
-        987.26,
-        1012.91,
-        968.31,
-        994.84
+        1183.97,
+        1013.48,
+        980.39,
+        1090.33,
+        1007.36
       ],
       "parallelSamplesMs": [
-        296.48,
-        293.09,
-        533.5,
-        274.1,
-        292.45
+        329.89,
+        314.57,
+        278.86,
+        318.75,
+        329.96
       ]
     },
     {
       "n": 8,
       "reps": 5,
-      "serialMedianMs": 1953.96,
-      "parallelMedianMs": 329.84,
-      "speedup": 5.92,
+      "serialMedianMs": 2033.31,
+      "parallelMedianMs": 394.69,
+      "speedup": 5.15,
       "serialSamplesMs": [
-        1953.96,
-        1986.52,
-        2205.42,
-        1808.16,
-        1871.65
+        2320.56,
+        2033.31,
+        2214.57,
+        1970.7,
+        1881.47
       ],
       "parallelSamplesMs": [
-        382.66,
-        329.84,
-        542.08,
-        258.71,
-        323.42
+        413.16,
+        488.93,
+        299.03,
+        394.69,
+        352.47
       ]
     },
     {
       "n": 16,
       "reps": 5,
-      "serialMedianMs": 3925.46,
-      "parallelMedianMs": 408.16,
-      "speedup": 9.62,
+      "serialMedianMs": 4299.66,
+      "parallelMedianMs": 518.08,
+      "speedup": 8.3,
       "serialSamplesMs": [
-        3952.04,
-        4453.42,
-        3888.74,
-        3925.46,
-        3901.2
+        4299.66,
+        4435,
+        4343.51,
+        3876.91,
+        3751.6
       ],
       "parallelSamplesMs": [
-        456.33,
-        429.19,
-        408.16,
-        293.35,
-        321.98
+        665.16,
+        874.86,
+        453.43,
+        518.08,
+        509.7
       ]
     }
   ],
@@ -112,92 +112,83 @@
       "stat_remote",
       "list_remote_dir"
     ],
-    "serialMedianMs": 535.9,
-    "parallelMedianMs": 272.05,
-    "speedup": 1.97,
-    "serialTokens": 2695,
-    "parallelTokens": 2695,
+    "serialMedianMs": 482.24,
+    "parallelMedianMs": 261.7,
+    "speedup": 1.84,
+    "serialTokens": 2708,
+    "parallelTokens": 2708,
     "serialSamplesMs": [
-      596.04,
-      535.9,
-      573.11,
-      430.19,
-      478.57
+      514.55,
+      332.79,
+      749.74,
+      422.82,
+      482.24
     ],
     "parallelSamplesMs": [
-      272.05,
-      286.94,
-      228.58,
-      286.14,
-      266.34
+      269.87,
+      226.51,
+      239.55,
+      264.45,
+      261.7
     ]
   },
   "scenario3ColdParallelBurst": {
     "mcp": {
       "calls": 6,
       "reps": 3,
-      "wallMsMedian": 554.78,
-      "authsMedian": 6,
-      "disablingMultiplexingMedian": 5,
+      "wallMsMedian": 608.39,
+      "authsMedian": 1,
+      "disablingMultiplexingMedian": 0,
       "samples": [
         {
           "rep": 0,
-          "wallMs": 706.92,
-          "auths": 6,
-          "disablingMultiplexing": 5,
-          "stderrSamples": [
-            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing",
-            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing"
-          ]
+          "wallMs": 580.66,
+          "auths": 1,
+          "disablingMultiplexing": 0,
+          "stderrSamples": []
         },
         {
           "rep": 1,
-          "wallMs": 493.94,
-          "auths": 6,
-          "disablingMultiplexing": 5,
-          "stderrSamples": [
-            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing",
-            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing"
-          ]
+          "wallMs": 682.87,
+          "auths": 1,
+          "disablingMultiplexing": 0,
+          "stderrSamples": []
         },
         {
           "rep": 2,
-          "wallMs": 554.78,
-          "auths": 6,
-          "disablingMultiplexing": 5,
-          "stderrSamples": [
-            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing",
-            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing"
-          ]
+          "wallMs": 608.39,
+          "auths": 1,
+          "disablingMultiplexing": 0,
+          "stderrSamples": []
         }
       ]
     },
     "cli": {
       "calls": 6,
       "reps": 3,
-      "wallMsMedian": 868.59,
-      "authsMedian": 6,
-      "disablingMultiplexingMedian": 5,
+      "wallMsMedian": 805.77,
+      "authsMedian": 1,
+      "disablingMultiplexingMedian": 0,
       "samples": [
         {
           "rep": 0,
-          "wallMs": 907.02,
-          "auths": 6,
-          "disablingMultiplexing": 5,
+          "wallMs": 605.56,
+          "auths": 1,
+          "disablingMultiplexing": 0,
           "parsingFailures": 0
         },
         {
           "rep": 1,
-          "wallMs": 749.69,
-          "auths": 6,
-          "disablingMultiplexing": 5,
+          "wallMs": 805.77,
+          "auths": 1,
+          "disablingMultiplexing": 0,
           "parsingFailures": 0
         },
         {
           "rep": 2,
-          "wallMs": 868.59,
-          "auths": 6,
-          "disablingMultiplexing": 5,
+          "wallMs": 961.6,
+          "auths": 1,
+          "disablingMultiplexing": 0,
           "parsingFailures": 0
         }
       ]
@@ -216,24 +207,24 @@
       "host08"
     ],
     "reps": 5,
-    "runOnManyMsMedian": 354.05,
-    "parallelMsMedian": 349.81,
+    "runOnManyMsMedian": 324.47,
+    "parallelMsMedian": 386.32,
     "runOnManyTokens": 216,
     "parallelTotalTokens": 200,
     "tokenRatio": 0.93,
     "runOnManySamplesMs": [
-      357.83,
-      306.57,
-      311.54,
-      367.71,
-      354.05
+      315.54,
+      364.2,
+      301.24,
+      330.39,
+      324.47
     ],
     "parallelSamplesMs": [
-      330.64,
-      343.79,
-      361.93,
-      368.28,
-      349.81
+      382.18,
+      388.99,
+      436.87,
+      353.57,
+      386.32
     ]
   },
   "scenario5TruncationRecovery": {
@@ -244,25 +235,27 @@
       "needle": "needle-7f3a"
     },
     "initial": {
-      "responseChars": 8599,
-      "responseTokens": 3369,
-      "wallMsMedian": 64.03,
+      "responseChars": 8839,
+      "responseTokens": 3443,
+      "wallMsMedian": 87.99,
       "stdoutTruncated": true,
       "stderrTruncated": false,
       "truncation": "headtail",
       "stdoutBytes": 1000190,
       "stdoutLines": 6682,
       "needleInResponse": false,
-      "outputIdPresent": false,
+      "outputIdPresent": true,
       "resultKeys": [
         "alias",
         "ok",
         "exitCode",
+        "hint",
         "stdout",
         "stdoutTruncated",
         "stdoutBytes",
         "stdoutLines",
         "truncation",
+        "outputId",
         "reused"
       ]
     },
@@ -272,21 +265,21 @@
         "available": true,
         "calls": 2,
         "found": true,
-        "initialResponseTokens": 3369,
+        "initialResponseTokens": 3443,
         "recoveryTokens": 405652,
-        "totalTokens": 409021,
+        "totalTokens": 409095,
         "recoveryResponseChars": 1033666,
-        "wallMsMedian": 135.44,
-        "initialMsMedian": 59.53,
-        "recoveryMsMedian": 74.29,
+        "wallMsMedian": 78.53,
+        "initialMsMedian": 41.74,
+        "recoveryMsMedian": 35.3,
         "initialHasNeedle": false,
-        "initialOutputIdPresent": false,
+        "initialOutputIdPresent": true,
         "recoveryIsError": false,
         "recoverySample": "{\"alias\":\"local\",\"ok\":true,\"exitCode\":0,\"stdout\":\"2026/11/18 14:00:00 [info] 4242#4242: *100000 upstream ok page=0 request: \\\"GET /v1/orders?page=0 HTTP/1.1\\\" host: \\\"api.example.com\\\" latency=12ms\\n2026/11/18 14:00:01 [info] 4242#4242: *100001 upstream ok page=1 request: \\\"GET /v1/orders?page=1 HTT",
         "samplesMs": [
-          135.44,
-          152.07,
-          127.42
+          194.67,
+          78.53,
+          46.78
         ]
       },
       {
@@ -294,37 +287,44 @@
         "available": true,
         "calls": 2,
         "found": true,
-        "initialResponseTokens": 3369,
+        "initialResponseTokens": 3443,
         "recoveryTokens": 114,
-        "totalTokens": 3483,
+        "totalTokens": 3557,
         "recoveryResponseChars": 336,
-        "wallMsMedian": 30.94,
-        "initialMsMedian": 17.61,
-        "recoveryMsMedian": 13.51,
+        "wallMsMedian": 43.3,
+        "initialMsMedian": 21.05,
+        "recoveryMsMedian": 22.18,
         "initialHasNeedle": false,
-        "initialOutputIdPresent": false,
+        "initialOutputIdPresent": true,
         "recoveryIsError": false,
         "recoverySample": "{\"alias\":\"local\",\"ok\":true,\"exitCode\":0,\"stdout\":\"3342:2026/11/18 14:02:30 [error] 4242#4242: *125000 upstream request failed: ERROR needle-7f3a code=42 while reading response header from upstream, client: 203.0.113.42, server: api.example.com, request: \\\"GET /v1/orders?page=2500 HTTP/1.1\\\", host: \\",
         "samplesMs": [
-          30.94,
-          43.47,
-          26.87
+          28.89,
+          43.3,
+          101.16
         ]
       },
       {
         "strategy": "read_output {id, grep: 'needle'}",
-        "available": false,
-        "note": "read_output tool is not present in tools/list on this tree",
+        "available": true,
         "calls": 2,
-        "found": false,
-        "initialResponseTokens": 3369,
-        "recoveryTokens": null,
-        "totalTokens": null,
-        "wallMsMedian": null,
-        "initialMsMedian": null,
-        "recoveryMsMedian": null,
+        "found": true,
+        "initialResponseTokens": 3443,
+        "recoveryTokens": 136,
+        "totalTokens": 3579,
+        "recoveryResponseChars": 396,
+        "wallMsMedian": 74.07,
+        "initialMsMedian": 46.68,
+        "recoveryMsMedian": 28.29,
         "initialHasNeedle": false,
-        "initialOutputIdPresent": false
+        "initialOutputIdPresent": true,
+        "recoveryIsError": false,
+        "recoverySample": "{\"ok\":true,\"id\":\"omxtiri4u8zisdb\",\"stream\":\"stdout\",\"totalLines\":6682,\"matches\":1,\"content\":\"3342\\t2026/11/18 14:02:30 [error] 4242#4242: *125000 upstream request failed: ERROR needle-7f3a code=42 while reading response header from upstream, client: 203.0.113.42, server: api.example.com, request: \\\"",
+        "samplesMs": [
+          114.45,
+          74.07,
+          63.61
+        ]
       }
     ]
   }
