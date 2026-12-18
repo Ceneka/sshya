@@ -144,6 +144,41 @@ describe('executeCopy', () => {
     expect(result.timedOut).toBe(false);
   });
 
+  test('uses the warm gate when reuse is on and removes the leader marker on exit', async () => {
+    const controlDir = path.join(tempDir, `warm-control-${counter++}`);
+    const previousControl = process.env.SSHYA_CONTROL_DIR;
+    const previousReuse = process.env.SSHYA_REUSE;
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      delete process.env.SSHYA_REUSE;
+      process.env.SSHYA_SCP_BIN = writeScript('scp-warm.sh', 'sleep 0.05; printf ok');
+
+      const result = await executeCopy(connection, '/tmp/local', '/tmp/remote', {
+        timeoutMs: 5000,
+        reuse: true,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.stderr).toBe('');
+      expect(fs.existsSync(controlDir)).toBe(true);
+      // The fake scp never creates a ControlSocket, so a leaked marker would
+      // still be visible here.
+      expect(fs.readdirSync(controlDir).filter(name => name.endsWith('.warming'))).toEqual([]);
+    } finally {
+      if (previousControl === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControl;
+      }
+      if (previousReuse === undefined) {
+        delete process.env.SSHYA_REUSE;
+      } else {
+        process.env.SSHYA_REUSE = previousReuse;
+      }
+      fs.rmSync(controlDir, { recursive: true, force: true });
+    }
+  });
+
   test('forces the SFTP protocol with -s and makes ~ relative', async () => {
     const argsFile = path.join(tempDir, 'scp-sftp-args.txt');
     process.env.SSHYA_SCP_BIN = writeScript('scp-sftp.sh', `printf '%s\\n' "$@" > '${argsFile}'`);

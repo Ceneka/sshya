@@ -140,3 +140,33 @@ export const controlSocketStat = (connection: Connection): ControlSocketStat | u
 
 export const controlTarget = (connection: Connection): string =>
   `${connection.user}@${connection.host}`;
+
+const CONTROL_SOCKET_NOISE_LINE = /^ControlSocket .+ already exists, disabling multiplexing$/;
+
+/**
+ * OpenSSH prints this warning when two clients race to create the same
+ * ControlSocket. The warm gate prevents the race, but if the warning still
+ * slips through (for example an external ssh client raced us), drop only that
+ * exact client-generated line from captured stderr.
+ */
+export const stripControlSocketNoise = (stderr: string): string => {
+  if (
+    !stderr.includes('ControlSocket ')
+    || !stderr.includes('already exists, disabling multiplexing')
+  ) {
+    return stderr;
+  }
+
+  const lines = stderr.split('\n');
+  let changed = false;
+  const kept: string[] = [];
+  for (const line of lines) {
+    const text = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (CONTROL_SOCKET_NOISE_LINE.test(text)) {
+      changed = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return changed ? kept.join('\n') : stderr;
+};

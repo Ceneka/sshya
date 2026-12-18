@@ -649,6 +649,57 @@ describe('MCP compact responses', () => {
   });
 });
 
+describe('MCP parallel tool calls', () => {
+  test('16 concurrent run_command calls run together and all succeed', async () => {
+    const counter = path.join(tempDir, `${storeCounter}-burst-barrier.log`);
+    fs.writeFileSync(counter, '');
+    process.env.SSHYA_TEST_COUNTER = counter;
+    process.env.SSHYA_SSH_BIN = writeScript('ssh-burst.sh', [
+      'printf \'x\\n\' >> "$SSHYA_TEST_COUNTER"',
+      'while [ "$(wc -l < "$SSHYA_TEST_COUNTER")" -lt 16 ]; do sleep 0.05; done',
+      'printf \'burst-ok\\n\'',
+      '',
+    ].join('\n'));
+    seed([{ alias: 'web' }]);
+    const dbPath = process.env.SSHYA_DB!;
+    const originalRename = fs.renameSync;
+    let usageWrites = 0;
+    fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === dbPath) {
+        usageWrites += 1;
+      }
+      return originalRename(from, to);
+    }) as typeof fs.renameSync;
+
+    try {
+      await withServer({}, async (client) => {
+        // Each fake ssh blocks until all 16 calls have arrived. If tool handlers
+        // serialized, the first calls would time out before the barrier fills.
+        const results = await Promise.all(Array.from({ length: 16 }, () =>
+          callJson<{ ok: boolean; stdout: string }>(client, 'run_command', {
+            alias: 'web',
+            command: 'burst',
+            timeoutMs: 5000,
+            reuse: false,
+          }),
+        ));
+
+        for (const result of results) {
+          expect(result.isError).toBe(false);
+          expect(result.data.ok).toBe(true);
+          expect(result.data.stdout).toBe('burst-ok\n');
+        }
+      });
+      expect(getConnectionByAlias('web')?.lastUsed).toBeGreaterThan(0);
+      // The 16 parallel calls collapse to one usage store write (60s MRU skip).
+      expect(usageWrites).toBe(1);
+    } finally {
+      fs.renameSync = originalRename;
+      delete process.env.SSHYA_TEST_COUNTER;
+    }
+  });
+});
+
 describe('MCP lean connection listings', () => {
   test('list_connections and the resource return alias, target, and non-empty fields, newest first', async () => {
     upsertConnection({ alias: 'old', user: 'tester', host: 'old.example.test', port: '22' });
@@ -1425,6 +1476,16 @@ describe('MCP secrets', () => {
       expect(guide).toContain('tty: true');
     });
   });
+
+  test('guide documents parallel tool calls and batching', async () => {
+    await withServer({}, async (client) => {
+      const guide = await readTextResource(client, 'sshya://guide');
+      expect(guide).toContain('Independent tool calls run concurrently');
+      expect(guide).toContain('share one pooled SSH master per host');
+      expect(guide).toContain('run_on_many when the same command runs on many hosts');
+      expect(guide).toContain('batch them into one run_command');
+    });
+  });
 });
 
 describe('MCP resource notifications', () => {
@@ -1465,6 +1526,28 @@ describe('MCP tool budget', () => {
       const properties = (runCommand!.inputSchema as { properties?: Record<string, unknown> }).properties;
       expect(properties).not.toHaveProperty('tail');
       expect(properties?.truncate).toBeDefined();
+    });
+  });
+
+  test('read-only tools advertise readOnlyHint while run_command does not', async () => {
+    await withServer({}, async (client) => {
+      const tools = (await client.listTools()).tools;
+      const readOnlyTools = [
+        'list_connections',
+        'get_connection',
+        'test_connection',
+        'print_ssh_command',
+        'read_remote_file',
+        'list_remote_dir',
+        'grep_remote',
+        'stat_remote',
+      ];
+      for (const name of readOnlyTools) {
+        const tool = tools.find(entry => entry.name === name);
+        expect({ name, hint: tool?.annotations?.readOnlyHint }).toEqual({ name, hint: true });
+      }
+      const runCommand = tools.find(tool => tool.name === 'run_command');
+      expect(runCommand?.annotations?.readOnlyHint).not.toBe(true);
     });
   });
 });

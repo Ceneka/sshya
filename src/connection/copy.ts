@@ -3,7 +3,13 @@ import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { expandHomePath, getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
 import { ByteCapture, defaultMaxOutputBytes } from '../helpers/capture';
+import {
+    controlSocketPath,
+    reuseEnabled,
+    stripControlSocketNoise,
+} from '../helpers/control';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
+import { acquireWarmSlot, type WarmSlotHandle } from '../helpers/warm';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { installSignalForwarding } from '../helpers/signals';
 import { buildSshOptionArgs, type HostKeyChecking } from '../helpers/ssh';
@@ -21,6 +27,8 @@ export interface CopyOptions {
     batchMode?: boolean;
     /** Reuse a pooled ControlMaster connection. Defaults to true. */
     reuse?: boolean;
+    /** Cancels waiting for a warming ControlSocket. */
+    signal?: AbortSignal;
     /** First-contact host key policy. */
     hostKeyChecking?: HostKeyChecking;
     /**
@@ -323,7 +331,7 @@ const invalidPathResult = (connection: Connection, problem: string): CopyResult 
     hint: problem,
 });
 
-export const executeCopy = (
+export const executeCopy = async (
     connection: Connection,
     source: string,
     destination: string,
@@ -336,7 +344,7 @@ export const executeCopy = (
     const localOperand = expandHomePath(download ? destination : source) ?? (download ? destination : source);
     const problem = copyLocalOperandProblem(localOperand, localRole);
     if (problem) {
-        return Promise.resolve(invalidPathResult(connection, problem));
+        return invalidPathResult(connection, problem);
     }
 
     const protocol = scpProtocol();
@@ -345,7 +353,7 @@ export const executeCopy = (
     const remotePath = resolveRemotePath(connection, remoteOperand);
     const remoteProblem = sftp ? undefined : legacyRemotePathProblem(remotePath);
     if (remoteProblem) {
-        return Promise.resolve(invalidPathResult(connection, remoteProblem));
+        return invalidPathResult(connection, remoteProblem);
     }
 
     const args = buildCopyArgs(
@@ -360,11 +368,43 @@ export const executeCopy = (
         },
     );
     const timeoutMs = clampTimeoutMs(options.timeoutMs);
+    const reuse = reuseEnabled(options.reuse ?? true);
+
+    let warmHandle: WarmSlotHandle | undefined;
+    let remainingTimeoutMs = timeoutMs;
+    if (reuse && args.includes('ControlMaster=auto')) {
+        const slot = await acquireWarmSlot(controlSocketPath(connection), {
+            reuse: true,
+            connectTimeoutMs: 10_000,
+            timeoutMs,
+            ...(options.signal ? { signal: options.signal } : {}),
+        });
+        warmHandle = slot.handle;
+        const waitedMs = slot.waitedMs;
+        const exceededCallTimeout = timeoutMs !== undefined && timeoutMs - waitedMs <= 0;
+        if (slot.timedOut || exceededCallTimeout) {
+            warmHandle?.release();
+            const failure = classifySshError('', { timedOut: true, timeoutMs });
+            return {
+                ok: false,
+                alias: connection.alias,
+                exitCode: null,
+                stdout: '',
+                stderr: '',
+                timedOut: true,
+                durationMs: Date.now() - startedAt,
+                ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+            };
+        }
+        remainingTimeoutMs = timeoutMs === undefined ? undefined : Math.max(0, timeoutMs - waitedMs);
+    }
+
     const maxBytes = defaultMaxOutputBytes();
     const stdoutCapture = new ByteCapture({ maxBytes });
     const stderrCapture = new ByteCapture({ maxBytes: Math.min(maxBytes, 16 * 1024) });
 
-    return new Promise<CopyResult>((resolve) => {
+    try {
+      return await new Promise<CopyResult>((resolve) => {
         const child = spawn(scpBinary(), args, {
             stdio: mode === 'inherit' ? ['inherit', 'inherit', 'pipe'] : ['ignore', 'pipe', 'pipe'],
             detached: process.platform !== 'win32',
@@ -413,7 +453,7 @@ export const executeCopy = (
         let killTimer: NodeJS.Timeout | undefined;
         let forceKillTimer: NodeJS.Timeout | undefined;
 
-        if (timeoutMs) {
+        if (remainingTimeoutMs) {
             killTimer = setTimeout(() => {
                 timedOut = true;
                 killChild('SIGTERM');
@@ -423,7 +463,7 @@ export const executeCopy = (
                     settleTimer.unref?.();
                 }, 2000);
                 forceKillTimer.unref?.();
-            }, timeoutMs);
+            }, remainingTimeoutMs);
         }
 
         const finish = (exitCode: number | null) => {
@@ -431,11 +471,12 @@ export const executeCopy = (
                 return;
             }
             settled = true;
+            warmHandle?.release();
             if (killTimer) clearTimeout(killTimer);
             if (forceKillTimer) clearTimeout(forceKillTimer);
             uninstallSignals?.();
             const ok = exitCode === 0 && !timedOut;
-            const stderr = stderrCapture.text();
+            const stderr = stripControlSocketNoise(stderrCapture.text());
             const failure = spawnError
                 ? spawnFailure(spawnError)
                 // scp exits 1 for nearly every failure, including connection
@@ -476,6 +517,10 @@ export const executeCopy = (
         });
         child.on('close', (code) => finish(code));
     });
+    } finally {
+        // Covers a synchronous spawn throw before the child handlers are attached.
+        warmHandle?.release();
+    }
 };
 
 const normalizeCopyArgs = (first?: string, second?: string, third?: string): NormalizedCopyArgs => {
