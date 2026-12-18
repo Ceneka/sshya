@@ -195,6 +195,11 @@ export const buildRemoteCommandLine = (
  */
 export const buildInteractiveSshArgs = (connection: Connection): string[] => {
   const args = buildSshArgs(connection, { tty: true, interactiveTty: true, reuse: false });
+  // Without a remote path the default login shell is already what we want;
+  // only a `cd` needs the explicit `exec "$SHELL" -l` to keep a login shell.
+  if (!connection.remote_path?.trim()) {
+    return args;
+  }
   const remoteCommand = buildRemoteCommand({
     remotePath: connection.remote_path,
     postCommand: 'exec "$SHELL" -l',

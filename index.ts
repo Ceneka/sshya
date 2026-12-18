@@ -132,8 +132,9 @@ const resolveHostKeyChecking = async (options: {
 };
 
 program
+  .name('sshya')
   .version(version)
-  .description('A simple CLI to manage your SSH connections');
+  .description('SSH connection manager for humans and AI agents: fuzzy picker, JSON CLI, and MCP server');
 
 program
   .command('connect [alias]')

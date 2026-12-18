@@ -188,8 +188,8 @@ describe('print output', () => {
     expect(human.status).toBe(0);
     expect(human.stdout.trim()).toBe(payload.interactiveSshCommand);
     expect(shellWords(human.stdout.trim())).toEqual(['ssh', ...payload.interactiveSshArgs]);
-    expect(shellWords(human.stdout.trim()).at(-1)).toBe('exec "$SHELL" -l');
-    expect(shellWords(human.stdout.trim())).toContain('root@203.0.113.10');
+    expect(shellWords(human.stdout.trim()).at(-1)).toBe('root@203.0.113.10');
+    expect(human.stdout).not.toContain('exec');
   });
 
   test('print --help describes the ready-to-run SSH command', () => {
