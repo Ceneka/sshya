@@ -4,7 +4,8 @@
   "module": "dist/index.js",
   "type": "module",
   "version": "0.9.0",
-  "description": "CLI and MCP server for managing SSH connections with aliases, pooled connections, and LLM-friendly JSON output",
+  "mcpName": "io.github.Ceneka/sshya",
+  "description": "SSH for humans and AI agents: a fuzzy connection picker plus a token-efficient JSON CLI and MCP server with pooled connections, bounded output, and guardrails",
   "license": "MIT",
   "author": "ceneka",
   "keywords": [
@@ -50,7 +51,8 @@
     "bench:startup": "bun run scripts/bench-startup.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+    "prepublishOnly": "bun run typecheck && bun test && bun run build",
+    "version": "node scripts/sync-server-json.mjs && git add server.json"
   },
   "files": [
     "dist",
