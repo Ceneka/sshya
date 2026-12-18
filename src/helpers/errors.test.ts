@@ -1,9 +1,32 @@
 import { describe, expect, test } from 'bun:test';
+import { stripControlSocketNoise } from './control';
 import { classifySshError, isTransportErrorKind } from './errors';
 
 describe('classifySshError', () => {
   test('returns undefined for success', () => {
     expect(classifySshError('', { exitCode: 0 })).toBeUndefined();
+  });
+
+  test('the ControlSocket race warning does not confuse classification', () => {
+    const warning = 'ControlSocket /tmp/pool/abc already exists, disabling multiplexing';
+    expect(classifySshError(warning, { exitCode: 0 })).toBeUndefined();
+    expect(classifySshError(`${warning}\nPermission denied (publickey).`, { exitCode: 255 })?.kind).toBe('auth');
+  });
+
+  test('strips only the exact OpenSSH ControlSocket race warning line', () => {
+    expect(
+      stripControlSocketNoise(
+        'before\nControlSocket /tmp/pool/abc already exists, disabling multiplexing\nafter\n',
+      ),
+    ).toBe('before\nafter\n');
+    expect(
+      stripControlSocketNoise('ControlSocket /tmp/pool/abc already exists, disabling multiplexing'),
+    ).toBe('');
+    // A remote command printing something similar is not stripped.
+    expect(stripControlSocketNoise('ControlSocket /tmp/x exists\n')).toBe('ControlSocket /tmp/x exists\n');
+    expect(
+      stripControlSocketNoise('warning: ControlSocket /tmp/x already exists, disabling multiplexing\n'),
+    ).toBe('warning: ControlSocket /tmp/x already exists, disabling multiplexing\n');
   });
 
   test('classifies host key failures with a retry hint', () => {

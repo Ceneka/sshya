@@ -21,7 +21,7 @@ import { randomUUID } from 'crypto';
 import path from 'path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { executeSshCommand, type RunResult } from '../connection/run';
-import { getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
+import { getConnectionByAlias, recordConnectionsUsageAsync, type Connection } from '../database';
 import { isTransportErrorKind } from '../helpers/errors';
 import { quoteRemotePath, quoteShellArg } from '../helpers/shell';
 import { resolveMcpHostKeyChecking } from '../helpers/ssh';
@@ -270,12 +270,12 @@ interface RemoteRunOptions {
   captureStdoutBytes?: boolean;
 }
 
-const runRemote = (
+const runRemote = async (
   connection: Connection,
   command: string,
   options: RemoteRunOptions = {},
 ): Promise<RunResult> => {
-  recordConnectionUsage(connection.alias);
+  await recordConnectionsUsageAsync([connection.alias]);
   return executeSshCommand(connection, command, {
     batchMode: true,
     cwd: true,

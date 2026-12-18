@@ -123,6 +123,60 @@ describe('executeSshCommand', () => {
     expect(result.truncation).toBeUndefined();
   });
 
+  test('strips only the exact OpenSSH ControlSocket race warning from captured stderr', async () => {
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'mux-warning.sh',
+      "printf 'keep this\\nControlSocket /tmp/pool/deadbeef already exists, disabling multiplexing\\nkeep that\\n' >&2; printf ok",
+    );
+
+    const result = await executeSshCommand(connection, 'true', { reuse: false });
+
+    expect(result.ok).toBe(true);
+    expect(result.stderr).toBe('keep this\nkeep that\n');
+  });
+
+  test('leader removes its warm marker when ssh exits, and reuse-off skips the gate', async () => {
+    const controlDir = path.join(tempDir, 'warm-control');
+    const previousControlDir = process.env.SSHYA_CONTROL_DIR;
+    const previousReuse = process.env.SSHYA_REUSE;
+    try {
+      process.env.SSHYA_CONTROL_DIR = controlDir;
+      delete process.env.SSHYA_REUSE;
+      process.env.SSHYA_SSH_BIN = writeScript('warm-ssh.sh', 'sleep 0.05; printf ok');
+
+      const pooled = await executeSshCommand(connection, 'true', { timeoutMs: 5000 });
+      expect(pooled.ok).toBe(true);
+      expect(pooled.stdout).toBe('ok');
+      expect(pooled.reused).toBe(false);
+      // The fake ssh never creates a ControlSocket; the marker must still be
+      // removed when the leader exits instead of being left for followers.
+      expect(fs.existsSync(controlDir)).toBe(true);
+      expect(fs.readdirSync(controlDir).filter(name => name.endsWith('.warming'))).toEqual([]);
+
+      fs.rmSync(controlDir, { recursive: true, force: true });
+      const noReuse = await executeSshCommand(connection, 'true', { reuse: false });
+      expect(noReuse.ok).toBe(true);
+      expect(fs.existsSync(controlDir)).toBe(false);
+
+      process.env.SSHYA_REUSE = '0';
+      const envDisabled = await executeSshCommand(connection, 'true', { reuse: true });
+      expect(envDisabled.ok).toBe(true);
+      expect(fs.existsSync(controlDir)).toBe(false);
+    } finally {
+      if (previousControlDir === undefined) {
+        delete process.env.SSHYA_CONTROL_DIR;
+      } else {
+        process.env.SSHYA_CONTROL_DIR = previousControlDir;
+      }
+      if (previousReuse === undefined) {
+        delete process.env.SSHYA_REUSE;
+      } else {
+        process.env.SSHYA_REUSE = previousReuse;
+      }
+      fs.rmSync(controlDir, { recursive: true, force: true });
+    }
+  });
+
   test('reports the exit code and classifies auth failures', async () => {
     process.env.SSHYA_SSH_BIN = writeScript(
       'auth.sh',

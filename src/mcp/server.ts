@@ -8,7 +8,6 @@ import {
   initDB,
   LinkedConnectionError,
   ReadonlyConnectionError,
-  recordConnectionUsage,
   recordConnectionsUsageAsync,
   removeConnection,
   updateConnection,
@@ -585,7 +584,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         return secretLoad.result;
       }
 
-      recordConnectionUsage(alias);
+      await recordConnectionsUsageAsync([alias]);
       const stdoutMaxBytes = Math.max(1, Math.min(
         Math.floor(maxOutputBytes ?? MCP_DEFAULT_STDOUT_BYTES),
         MCP_MAX_RUN_OUTPUT_BYTES,
@@ -875,7 +874,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           }
         }
 
-        recordConnectionUsage(alias);
+        await recordConnectionsUsageAsync([alias]);
         const result = await executeSshCommand(connection, commands.join(' && '), {
           batchMode: true,
           cwd: true,
@@ -954,7 +953,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         return readonlyConnectionDenial(alias, 'copy_file uploads');
       }
 
-      recordConnectionUsage(alias);
+      await recordConnectionsUsageAsync([alias]);
       const result = await executeCopy(connection, source, destination, {
         download: direction === 'download',
         recursive: recursive === true,
@@ -1161,7 +1160,9 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '## Mental model',
           '- Each `run_command` is an independent, non-interactive shell. There is no live shell between calls: `cd` and exports do not persist.',
           '- Pass `cwd: true` (the default) to start in the stored `remote_path`, or include `cd /path && ...` in the command.',
-          '- Connections are pooled with OpenSSH ControlMaster. The first call pays the handshake; later calls usually attach to a warm session (`reused: true`). Pass `reuse: false` to force a fresh connection.',
+          '- Connections are pooled with OpenSSH ControlMaster. The first call pays the handshake; later calls usually attach to a warm session (`reused: true`). Pass `reuse: false` to force a fresh connection. Concurrent cold calls to the same host wait for one shared master instead of racing.',
+          '- Independent tool calls run concurrently on the server: issue several run_command/read_remote_file/grep_remote calls in one turn; they share one pooled SSH master per host. Use run_on_many when the same command runs on many hosts.',
+          '- For sequential steps on one host, batch them into one run_command (`cmd1; cmd2`) to save a round trip.',
           '- `BatchMode=yes`, `-T`, and a connect timeout are always on. Password prompts fail instead of hanging.',
           '- `tty: true` forces a remote pseudo-terminal (`-tt`) even though MCP has no local terminal; expect CRLF line endings.',
           '',

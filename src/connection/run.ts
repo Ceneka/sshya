@@ -2,7 +2,13 @@ import { spawn, type StdioOptions } from 'child_process';
 import chalk from '../lib/color';
 import { recordConnectionUsage, type Connection } from '../database';
 import { ByteCapture, defaultMaxOutputBytes, type CaptureMode } from '../helpers/capture';
-import { controlSocketStat, reuseEnabled } from '../helpers/control';
+import {
+  controlSocketPath,
+  controlSocketStat,
+  reuseEnabled,
+  stripControlSocketNoise,
+} from '../helpers/control';
+import { acquireWarmSlot, type WarmSlotHandle } from '../helpers/warm';
 import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/errors';
 import { installSignalForwarding } from '../helpers/signals';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
@@ -31,6 +37,8 @@ export interface RunOptions {
   cwd?: boolean;
   /** Abort the command after this many milliseconds. */
   timeoutMs?: number;
+  /** Cancels waiting for a warming ControlSocket (and any future cancellation hooks). */
+  signal?: AbortSignal;
   /** Reuse a pooled ControlMaster connection. Defaults to true. */
   reuse?: boolean;
   /** First-contact host key policy. */
@@ -179,13 +187,13 @@ export const executeSshCommand = async (
   const outputMode = options.outputMode ?? 'head';
   const batchMode = options.batchMode ?? true;
   const reuse = reuseEnabled(options.reuse);
-  const socketBefore = reuse ? controlSocketStat(connection) : undefined;
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
+  const connectTimeoutSeconds = options.connectTimeout ?? 10;
 
   const args = buildSshArgs(connection, {
     tty: options.tty,
     batchMode,
-    connectTimeout: options.connectTimeout ?? 10,
+    connectTimeout: connectTimeoutSeconds,
     reuse,
     hostKeyChecking: options.hostKeyChecking,
   });
@@ -221,7 +229,63 @@ export const executeSshCommand = async (
     ? [stdinMode, 'inherit', 'pipe']
     : [stdinMode, 'pipe', 'pipe'];
 
-  return new Promise<RunResult>((resolve) => {
+  let warmHandle: WarmSlotHandle | undefined;
+  let remainingTimeoutMs = timeoutMs;
+  if (reuse && args.includes('ControlMaster=auto')) {
+    const slot = await acquireWarmSlot(controlSocketPath(connection), {
+      reuse: true,
+      connectTimeoutMs: connectTimeoutSeconds * 1000,
+      timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    warmHandle = slot.handle;
+    const waitedMs = slot.waitedMs;
+    const exceededCallTimeout = timeoutMs !== undefined && timeoutMs - waitedMs <= 0;
+    if (slot.timedOut || exceededCallTimeout) {
+      warmHandle?.release();
+      const stderr = `[sshya] timed out after ${timeoutMs} ms\n`;
+      const failure = classifySshError(stderr, {
+        timedOut: true,
+        exitCode: null,
+        timeoutMs,
+        connectTimeoutSeconds: options.connectTimeout,
+      });
+      return {
+        ok: false,
+        alias: connection.alias,
+        command,
+        remoteCommand,
+        target: `${connection.user}@${connection.host}:${connection.port ?? '22'}`,
+        cwd: options.cwd !== false ? connection.remote_path : undefined,
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr,
+        ...(keepStdoutBytes ? { stdoutBuffer: Buffer.alloc(0) } : {}),
+        stdoutBytes: 0,
+        stderrBytes: Buffer.byteLength(stderr),
+        stdoutLines: 0,
+        stderrLines: 1,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: true,
+        remoteMayStillRun: true,
+        durationMs: Date.now() - startedAt,
+        timeoutMs: timeoutMs ?? null,
+        reused: false,
+        ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+      };
+    }
+    remainingTimeoutMs = timeoutMs === undefined ? undefined : Math.max(0, timeoutMs - waitedMs);
+  }
+
+  // Capture the socket stat after the warm gate: a follower that waited for the
+  // leader's socket sees it before spawning, so it reports `reused: true`,
+  // while the leader still sees no socket and creates the master.
+  const socketBefore = reuse ? controlSocketStat(connection) : undefined;
+
+  try {
+    return await new Promise<RunResult>((resolve) => {
     const child = spawn(resolveSshBinary(), args, {
       stdio,
       // Put ssh in its own process group so a timeout also kills helpers it
@@ -302,7 +366,7 @@ export const executeSshCommand = async (
     let settleTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
 
-    if (timeoutMs) {
+    if (remainingTimeoutMs) {
       killTimer = setTimeout(() => {
         timedOut = true;
         killChild('SIGTERM');
@@ -314,7 +378,7 @@ export const executeSshCommand = async (
           settleTimer.unref?.();
         }, SIGTERM_GRACE_MS);
         forceKillTimer.unref?.();
-      }, timeoutMs);
+      }, remainingTimeoutMs);
     }
 
     const finish = (exitCode: number | null, signal: NodeJS.Signals | null) => {
@@ -322,6 +386,7 @@ export const executeSshCommand = async (
         return;
       }
       settled = true;
+      warmHandle?.release();
       if (killTimer) clearTimeout(killTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       if (settleTimer) clearTimeout(settleTimer);
@@ -350,7 +415,7 @@ export const executeSshCommand = async (
       }
 
       const rawStdout = stdoutCapture?.text() ?? '';
-      const rawStderr = stderrCapture.text();
+      const rawStderr = stripControlSocketNoise(stderrCapture.text());
       const stdoutTruncated = stdoutCapture?.truncated ?? false;
       const stderrTruncated = stderrCapture.truncated;
       const ok = exitCode === 0 && !timedOut;
@@ -429,6 +494,10 @@ export const executeSshCommand = async (
     });
     child.on('close', (code, signal) => finish(code, signal));
   });
+  } finally {
+    // Covers a synchronous spawn throw before the child handlers are attached.
+    warmHandle?.release();
+  }
 };
 
 export async function runConnectionPrompt(
