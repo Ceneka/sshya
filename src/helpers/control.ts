@@ -19,15 +19,23 @@ const currentUid = (): number => (typeof process.getuid === 'function' ? process
 
 export const isMultiplexingSupported = (): boolean => process.platform !== 'win32';
 
+/**
+ * Per-user runtime directory under `$XDG_RUNTIME_DIR` (or the temp dir). The
+ * connection pool (`pool`) and truncated-output spills (`out`) share it.
+ */
+export const getRuntimeBaseDir = (): string => {
+  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
+  const base = runtimeDir && runtimeDir.length > 0 ? runtimeDir : os.tmpdir();
+  return path.join(base, `sshya-${currentUid()}`);
+};
+
 export const getControlDir = (): string => {
   const override = process.env.SSHYA_CONTROL_DIR?.trim();
   if (override) {
     return path.resolve(override);
   }
 
-  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
-  const base = runtimeDir && runtimeDir.length > 0 ? runtimeDir : os.tmpdir();
-  return path.join(base, `sshya-${currentUid()}`, 'pool');
+  return path.join(getRuntimeBaseDir(), 'pool');
 };
 
 /**
@@ -132,3 +140,34 @@ export const controlSocketStat = (connection: Connection): ControlSocketStat | u
 
 export const controlTarget = (connection: Connection): string =>
   `${connection.user}@${connection.host}`;
+
+/**
+ * OpenSSH prints this warning when two clients race to create the same
+ * ControlSocket. The warm gate prevents the race, but if the warning still
+ * slips through (for example an external ssh client raced us), drop only that
+ * exact client-generated line for THIS connection's socket from captured
+ * stderr. Remote output or another path stays untouched.
+ */
+export const stripControlSocketNoise = (stderr: string, socketPath: string): string => {
+  if (
+    !socketPath
+    || !stderr.includes('ControlSocket ')
+    || !stderr.includes('already exists, disabling multiplexing')
+  ) {
+    return stderr;
+  }
+  const noiseLine = `ControlSocket ${socketPath} already exists, disabling multiplexing`;
+
+  const lines = stderr.split('\n');
+  let changed = false;
+  const kept: string[] = [];
+  for (const line of lines) {
+    const text = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (text === noiseLine) {
+      changed = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return changed ? kept.join('\n') : stderr;
+};

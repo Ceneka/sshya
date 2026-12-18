@@ -390,6 +390,29 @@ program
   });
 
 program
+  .command('output [id]')
+  .description('Read spilled output from a truncated run, or list/clear saved outputs')
+  .option('--stream <stream>', 'Stream to read: stdout or stderr (default stdout)')
+  .option('--offset <line>', 'First line to read (1-based)')
+  .option('--limit <lines>', 'Maximum lines to read (default 200)')
+  .option('--tail <lines>', 'Read the last N lines')
+  .option('--grep <pattern>', 'JavaScript regex to search lines')
+  .option('--context <lines>', 'Context lines around grep matches (default 0)')
+  .option('--json', 'Machine-readable JSON output')
+  .action(async (id: string | undefined, options: {
+    stream?: string;
+    offset?: string;
+    limit?: string;
+    tail?: string;
+    grep?: string;
+    context?: string;
+    json?: boolean;
+  }) => {
+    const { outputCommand } = await import('./src/connection/output');
+    return outputCommand(id, options);
+  });
+
+program
   .command('pool [action] [alias]')
   .description('Inspect or close pooled SSH connections (list, close)')
   .option('--all', 'Close every pooled connection (with close)')

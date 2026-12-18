@@ -70,7 +70,7 @@ Add an `env` block with `SSHYA_DB` to keep an agent on its own connection store:
 
 ## Tools
 
-The default server exposes 17 tools. Mutating tools are absent in read-only mode; see [security.md](./security.md) for all guardrails.
+The default server exposes 18 tools. Mutating tools are absent in read-only mode; see [security.md](./security.md) for all guardrails.
 
 | Tool | What it does | Read-only mode |
 | --- | --- | --- |
@@ -82,6 +82,7 @@ The default server exposes 17 tools. Mutating tools are absent in read-only mode
 | `test_connection` | Runs a cheap `true` probe over SSH and reports success, duration, and pool reuse. | available |
 | `run_command` | Runs one non-interactive command on one connection with bounded output. | available (but `secretFiles` is refused) |
 | `run_on_many` | Fans one command out to up to 50 unique aliases with bounded concurrency. | available (but `secretFiles` is refused) |
+| `read_output` | Pages or greps saved full output from a truncated run without re-running it. | available |
 | `read_remote_file` | Reads numbered line ranges of a remote text file with byte caps. | available |
 | `list_remote_dir` | Lists one remote directory level with type/size/mtime/mode and symlink targets. | available |
 | `replace_in_remote_file` | Replaces exact text in a remote file atomically after verifying occurrence counts. | removed |
@@ -109,7 +110,9 @@ Tool arguments use strict schemas: unknown keys fail with an InvalidParams error
 
 Output defaults to 8 KiB stdout + 4 KiB stderr in `headtail` mode (first half + last half). `maxOutputBytes` raises the stdout cap (up to 1 MiB; the CLI's deprecated `--tail` alias is not exposed over MCP), and `truncate: "head" | "tail" | "headtail"` chooses which part survives. Narrow large logs with `grep`, `sed -n`, or `tail -n` instead of raising the cap.
 
-`run_on_many` shares a 2 MiB aggregate stdout budget across hosts: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`.
+When a stream is truncated, its full raw output is saved locally and the result carries `outputId` (the truncation marker and `hint` name it; the hint lists only the streams whose spill was persisted). Call `read_output` with that id to page (`offset`/`limit` or `tail`) or `grep` (JavaScript regex, optional `context` 0-20 lines around matches with `--` between groups) instead of re-running the command; `grep` matches only the first 64 KiB of a line, and one trailing CR is stripped from CRLF lines. `stream` defaults to `stdout`, `limit` to 200 (max 2000), and `maxBytes` to 8 KiB (max 256 KiB); replies use numbered `${line}\t${text}` lines with `totalLines`/`startLine`/`endLine`/`hasMore`/`nextOffset` (or `matches` for grep) and `truncated: true` when capped, with `partialLine: true` for an over-long line. Saved outputs live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (0600 in a 0700 directory, `SSHYA_SPILL_TTL` default 24h), follow the alias allowlist, and return `output_not_found` after expiry or cleanup. Small outputs never touch disk; runs that use secrets never spill to disk and carry no `outputId`; `SSHYA_SPILL=0` disables spilling.
+
+`run_on_many` shares a 2 MiB aggregate stdout budget across hosts: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`, and each truncated host carries its own `outputId`.
 
 ## `run_on_many` (fleet)
 
@@ -144,7 +147,7 @@ None of these tools allocate a TTY unless asked.
 `run_command` and `run_on_many` accept `secretFiles: { NAME: "/local/path" }` (absolute or `~`) instead of putting secret values in `command` or `stdin`, which stay in the agent transcript.
 
 - Files are read once per call (once for the whole fleet on `run_on_many`), one trailing newline is stripped, and the value reaches the remote shell as `$NAME` over stdin without appearing in argv or `ps`.
-- Captured output replaces values with `[REDACTED:NAME]` and reports `secretsRedacted: true`.
+- Captured output replaces values with `[REDACTED:NAME]` and reports `secretsRedacted: true`; runs with secrets never create a local spill file (`outputId` is absent).
 - `secretFiles` is incompatible with `tty: true` (`invalid_input`) and refused in read-only mode (`read_only`).
 - The `sshya://guide` resource has a "Secrets" section with examples and advice to single-quote `$NAME` so the remote shell expands it.
 - Limits: at most 16 secrets of 64 KiB each, no NUL bytes; names match `^[A-Za-z_][A-Za-z0-9_]*$` and must not start with `__sshya`.
@@ -153,9 +156,9 @@ None of these tools allocate a TTY unless asked.
 
 - An unknown alias fails with `errorKind: "alias_not_found"` and up to three fuzzy `suggestions` (never executed automatically). Every file tool uses the same helper.
 - sudo failures classify as `tty` (retry with `tty: true`, or use `sudo -n`) or `sudo_password` (configure NOPASSWD or use `sudo -n`).
-- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host.
+- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host. If the call times out while waiting for another call's pooled SSH login before spawning ssh, the command was not started: the reply has `timedOut: true` without `remoteMayStillRun` and a hint saying the command was not started.
 - Connection store errors (`store_invalid`, `io_error`, `store_locked`) return structured failures; the server still starts when the store is corrupt and never overwrites an unparsable store.
-- `errorKind` is stable and includes: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.
+- `errorKind` is stable and includes: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, `output_not_found`, `cancelled`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.
 - Links from a lazybackup instance are read-only remotely: changing alias/user/host/port or removing them fails with `linked_connection`; only `keyPath`, `remotePath`, and `readonly` are local.
 - `test_connection` is a cheap probe. `run_on_many` checks a fleet in one call.
 

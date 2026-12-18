@@ -5,6 +5,8 @@ import {
   buildInteractiveSshArgs,
   buildRemoteCommandLine,
   buildSshArgs,
+  resolveWarmConnectTimeoutMs,
+  sshConnectTimeoutSeconds,
 } from './ssh';
 import { buildSecretsPreamble } from './secrets';
 import { parseByteSize } from './capture';
@@ -69,6 +71,19 @@ describe('buildSshArgs', () => {
   test('passes a remote path that starts with a dash after --', () => {
     const args = buildInteractiveSshArgs({ ...connection, remote_path: '-srv/app' });
     expect(args.at(-1)).toBe('cd -- -srv/app && exec "$SHELL" -l');
+  });
+
+  test('mirrors the ConnectTimeout rounding for fractional, omitted, and <= 0 values', () => {
+    const fractional = buildSshArgs(connection, { batchMode: true, connectTimeout: 2.9 });
+    expect(fractional).toContain('ConnectTimeout=2');
+    expect(sshConnectTimeoutSeconds(2.9)).toBe(2);
+    expect(resolveWarmConnectTimeoutMs(2.9)).toBe(2000);
+    expect(resolveWarmConnectTimeoutMs(10)).toBe(10_000);
+    expect(resolveWarmConnectTimeoutMs(undefined)).toBe(10_000);
+    expect(resolveWarmConnectTimeoutMs(0)).toBe(10_000);
+    expect(resolveWarmConnectTimeoutMs(-3)).toBe(10_000);
+    const omitted = buildSshArgs(connection, { batchMode: true, connectTimeout: 0 });
+    expect(omitted.some(arg => arg.startsWith('ConnectTimeout='))).toBe(false);
   });
 });
 

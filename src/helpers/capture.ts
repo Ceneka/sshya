@@ -15,11 +15,25 @@ import { StringDecoder } from 'string_decoder';
  */
 export type CaptureMode = 'head' | 'tail' | 'headtail';
 
+/**
+ * Sink that lazily persists the exact raw stream once it exceeds the capture
+ * cap. `start` is called once with every byte seen so far (the chunk that
+ * crossed the cap included); `append` receives each later chunk in order.
+ */
+export interface CaptureSpill {
+  start(initial: Buffer): void;
+  append(chunk: Buffer): void;
+  /** Assigned when spilling starts; absent when disabled or the spill failed. */
+  readonly outputId?: string;
+}
+
 export interface CaptureOptions {
   /** Maximum bytes to keep. */
   maxBytes: number;
   /** Keep the beginning (default), the end, or both ends of the stream. */
   mode?: CaptureMode;
+  /** Optional full-stream spill sink (used only when the cap is exceeded). */
+  spill?: CaptureSpill;
 }
 
 /** CLI/JSON default. `SSHYA_MAX_OUTPUT` overrides it; MCP passes its own cap. */
@@ -160,9 +174,13 @@ export class ByteCapture {
   lineCount = 0;
   truncated = false;
 
+  private readonly spill?: CaptureSpill;
+  private spillStarted = false;
+
   constructor(options: CaptureOptions) {
     this.maxBytes = Math.max(1, Math.floor(options.maxBytes));
     this.mode = options.mode ?? 'head';
+    this.spill = options.spill;
 
     if (this.mode === 'head') {
       this.headLimit = this.maxBytes;
@@ -181,6 +199,19 @@ export class ByteCapture {
     const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     if (buffer.length === 0) {
       return;
+    }
+
+    if (this.spill) {
+      if (this.spillStarted) {
+        this.spill.append(buffer);
+      } else if (this.totalBytes + buffer.length > this.maxBytes) {
+        // Nothing was dropped before the first overflow, so the retained
+        // capture (head buffer in head mode, ring in tail, both in headtail)
+        // is the complete prefix in order.
+        this.spillStarted = true;
+        const previous = this.chunksToBuffer();
+        this.spill.start(previous.length > 0 ? Buffer.concat([previous, buffer]) : buffer);
+      }
     }
 
     this.totalBytes += buffer.length;
@@ -234,9 +265,15 @@ export class ByteCapture {
     const keptLines = countNewlines(head) + countNewlines(tail);
     const omittedLines = Math.max(0, this.lineCount - keptLines);
 
-    const marker = `\n[... sshya: ${formatCount(omittedLines)} lines / ${formatBytes(omittedBytes)} omitted ...]\n`;
+    const marker = `\n[... sshya: ${formatCount(omittedLines)} lines / ${formatBytes(omittedBytes)} omitted${this.retrievalNote()} ...]\n`;
 
     return decoder.write(head) + marker + decoder.write(tail) + decoder.end();
+  }
+
+  /** One-line pointer to the spilled output, present only when spilling worked. */
+  private retrievalNote(): string {
+    const id = this.spill?.outputId;
+    return id ? `; full output: read_output id=${id} (CLI: sshya output ${id})` : '';
   }
 
   private chunksToBuffer(): Buffer {
@@ -309,11 +346,11 @@ export class ByteCapture {
   }
 
   private headMarker(): string {
-    return `\n… [sshya] truncated: showing first ${formatBytes(this.maxBytes)} of ${formatBytes(this.totalBytes)} …\n`;
+    return `\n… [sshya] truncated: showing first ${formatBytes(this.maxBytes)} of ${formatBytes(this.totalBytes)}${this.retrievalNote()} …\n`;
   }
 
   private tailMarker(): string {
-    return `… [sshya] truncated: showing last ${formatBytes(this.maxBytes)} of ${formatBytes(this.totalBytes)} …\n`;
+    return `… [sshya] truncated: showing last ${formatBytes(this.maxBytes)} of ${formatBytes(this.totalBytes)}${this.retrievalNote()} …\n`;
   }
 }
 

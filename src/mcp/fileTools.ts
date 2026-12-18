@@ -18,12 +18,14 @@
  * detected at runtime where it is the only practical option.
  */
 import { randomUUID } from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { executeSshCommand, type RunResult } from '../connection/run';
-import { getConnectionByAlias, recordConnectionUsage, type Connection } from '../database';
+import { getConnectionByAlias, recordConnectionsUsageAsync, type Connection } from '../database';
 import { isTransportErrorKind } from '../helpers/errors';
 import { quoteRemotePath, quoteShellArg } from '../helpers/shell';
+import { spillPaths } from '../helpers/spill';
 import { resolveMcpHostKeyChecking } from '../helpers/ssh';
 import { aliasNotFound } from './aliasErrors';
 import type { McpPolicy } from './policy';
@@ -268,20 +270,23 @@ interface RemoteRunOptions {
   maxOutputBytes?: number;
   /** Keep exact stdout bytes for the UTF-8 guard in replace_in_remote_file. */
   captureStdoutBytes?: boolean;
+  /** Spill a truncated stdout for read_output (only tools that return the id). */
+  spill?: boolean;
 }
 
-const runRemote = (
+const runRemote = async (
   connection: Connection,
   command: string,
   options: RemoteRunOptions = {},
 ): Promise<RunResult> => {
-  recordConnectionUsage(connection.alias);
+  await recordConnectionsUsageAsync([connection.alias]);
   return executeSshCommand(connection, command, {
     batchMode: true,
     cwd: true,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     maxOutputBytes: options.maxOutputBytes,
     captureStdoutBytes: options.captureStdoutBytes,
+    ...(options.spill === true ? { spill: true } : {}),
     reuse: true,
     // MCP defaults to first-contact trust (TOFU) unless the operator set a stricter env policy.
     hostKeyChecking: resolveMcpHostKeyChecking(),
@@ -971,6 +976,7 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
 
       const result = await runRemote(connection, command, {
         maxOutputBytes: 256 * 1024,
+        spill: true,
       });
 
       const stderrText = result.stderr.trim();
@@ -1013,10 +1019,19 @@ export const registerFileTools = async (server: McpServer, policy: McpPolicy): P
       const matches = lines
         .slice(0, maximum)
         .map(line => line.replace(/^\.\//, ''));
+      // Only a stdout spill is useful for grep results; a stderr-only spill or
+      // a failed stdout file must not hand back an unusable id.
+      const stdoutOutputId = result.outputId
+        && result.stdoutTruncated
+        && fs.existsSync(spillPaths(result.outputId).stdout)
+        ? result.outputId
+        : undefined;
       return ok({
         ok: true,
         matches,
         truncated: result.stdoutTruncated || lines.length > maximum,
+        // The full match list when stdout itself was cut: page it with read_output.
+        ...(stdoutOutputId ? { outputId: stdoutOutputId } : {}),
       });
     },
   );

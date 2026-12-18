@@ -22,6 +22,7 @@ export type SshErrorKind =
   | 'sudo_password'
   | 'remote'
   | 'invalid-path'
+  | 'cancelled'
   | 'unknown';
 
 export interface SshFailure {
