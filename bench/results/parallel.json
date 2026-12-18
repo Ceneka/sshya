@@ -1,0 +1,331 @@
+{
+  "skipped": false,
+  "environment": {
+    "platform": "linux",
+    "bun": "1.4.4",
+    "nodeCli": "node",
+    "sshd": "127.0.0.1:38481",
+    "tokenizer": "gpt-tokenizer 3.x o200k_base (cl100k_base for reference)",
+    "reps": 5,
+    "truncationReps": 3,
+    "note": "real local sshd; MCP via createMcpServer + InMemoryTransport + SDK Client; CLI via built dist/index.js"
+  },
+  "features": {
+    "readOutputTool": false,
+    "outputIdInTruncatedResult": false
+  },
+  "scenario1WarmSerialVsParallel": [
+    {
+      "n": 1,
+      "reps": 5,
+      "serialMedianMs": 243.47,
+      "parallelMedianMs": 242.46,
+      "speedup": 1,
+      "serialSamplesMs": [
+        241.88,
+        244.85,
+        243.47,
+        245.61,
+        224.49
+      ],
+      "parallelSamplesMs": [
+        240.61,
+        250.42,
+        242.46,
+        242.83,
+        241.27
+      ]
+    },
+    {
+      "n": 4,
+      "reps": 5,
+      "serialMedianMs": 987.26,
+      "parallelMedianMs": 293.09,
+      "speedup": 3.37,
+      "serialSamplesMs": [
+        979.77,
+        987.26,
+        1012.91,
+        968.31,
+        994.84
+      ],
+      "parallelSamplesMs": [
+        296.48,
+        293.09,
+        533.5,
+        274.1,
+        292.45
+      ]
+    },
+    {
+      "n": 8,
+      "reps": 5,
+      "serialMedianMs": 1953.96,
+      "parallelMedianMs": 329.84,
+      "speedup": 5.92,
+      "serialSamplesMs": [
+        1953.96,
+        1986.52,
+        2205.42,
+        1808.16,
+        1871.65
+      ],
+      "parallelSamplesMs": [
+        382.66,
+        329.84,
+        542.08,
+        258.71,
+        323.42
+      ]
+    },
+    {
+      "n": 16,
+      "reps": 5,
+      "serialMedianMs": 3925.46,
+      "parallelMedianMs": 408.16,
+      "speedup": 9.62,
+      "serialSamplesMs": [
+        3952.04,
+        4453.42,
+        3888.74,
+        3925.46,
+        3901.2
+      ],
+      "parallelSamplesMs": [
+        456.33,
+        429.19,
+        408.16,
+        293.35,
+        321.98
+      ]
+    }
+  ],
+  "scenario2MixedBurst": {
+    "reps": 5,
+    "tools": [
+      "list_connections",
+      "get_connection",
+      "test_connection",
+      "run_command",
+      "read_remote_file",
+      "grep_remote",
+      "stat_remote",
+      "list_remote_dir"
+    ],
+    "serialMedianMs": 535.9,
+    "parallelMedianMs": 272.05,
+    "speedup": 1.97,
+    "serialTokens": 2695,
+    "parallelTokens": 2695,
+    "serialSamplesMs": [
+      596.04,
+      535.9,
+      573.11,
+      430.19,
+      478.57
+    ],
+    "parallelSamplesMs": [
+      272.05,
+      286.94,
+      228.58,
+      286.14,
+      266.34
+    ]
+  },
+  "scenario3ColdParallelBurst": {
+    "mcp": {
+      "calls": 6,
+      "reps": 3,
+      "wallMsMedian": 554.78,
+      "authsMedian": 6,
+      "disablingMultiplexingMedian": 5,
+      "samples": [
+        {
+          "rep": 0,
+          "wallMs": 706.92,
+          "auths": 6,
+          "disablingMultiplexing": 5,
+          "stderrSamples": [
+            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing",
+            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing"
+          ]
+        },
+        {
+          "rep": 1,
+          "wallMs": 493.94,
+          "auths": 6,
+          "disablingMultiplexing": 5,
+          "stderrSamples": [
+            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing",
+            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing"
+          ]
+        },
+        {
+          "rep": 2,
+          "wallMs": 554.78,
+          "auths": 6,
+          "disablingMultiplexing": 5,
+          "stderrSamples": [
+            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing",
+            "ControlSocket /tmp/opencode/sshya-parallel-z8jnve/parallel-IV2NU8/pool/18e155289883043b90447d07 already exists, disabling multiplexing"
+          ]
+        }
+      ]
+    },
+    "cli": {
+      "calls": 6,
+      "reps": 3,
+      "wallMsMedian": 868.59,
+      "authsMedian": 6,
+      "disablingMultiplexingMedian": 5,
+      "samples": [
+        {
+          "rep": 0,
+          "wallMs": 907.02,
+          "auths": 6,
+          "disablingMultiplexing": 5,
+          "parsingFailures": 0
+        },
+        {
+          "rep": 1,
+          "wallMs": 749.69,
+          "auths": 6,
+          "disablingMultiplexing": 5,
+          "parsingFailures": 0
+        },
+        {
+          "rep": 2,
+          "wallMs": 868.59,
+          "auths": 6,
+          "disablingMultiplexing": 5,
+          "parsingFailures": 0
+        }
+      ]
+    }
+  },
+  "scenario4ManyHosts": {
+    "k": 8,
+    "aliases": [
+      "host01",
+      "host02",
+      "host03",
+      "host04",
+      "host05",
+      "host06",
+      "host07",
+      "host08"
+    ],
+    "reps": 5,
+    "runOnManyMsMedian": 354.05,
+    "parallelMsMedian": 349.81,
+    "runOnManyTokens": 216,
+    "parallelTotalTokens": 200,
+    "tokenRatio": 0.93,
+    "runOnManySamplesMs": [
+      357.83,
+      306.57,
+      311.54,
+      367.71,
+      354.05
+    ],
+    "parallelSamplesMs": [
+      330.64,
+      343.79,
+      361.93,
+      368.28,
+      349.81
+    ]
+  },
+  "scenario5TruncationRecovery": {
+    "log": {
+      "bytes": 1000190,
+      "lines": 6682,
+      "needleLine": 3342,
+      "needle": "needle-7f3a"
+    },
+    "initial": {
+      "responseChars": 8599,
+      "responseTokens": 3369,
+      "wallMsMedian": 64.03,
+      "stdoutTruncated": true,
+      "stderrTruncated": false,
+      "truncation": "headtail",
+      "stdoutBytes": 1000190,
+      "stdoutLines": 6682,
+      "needleInResponse": false,
+      "outputIdPresent": false,
+      "resultKeys": [
+        "alias",
+        "ok",
+        "exitCode",
+        "stdout",
+        "stdoutTruncated",
+        "stdoutBytes",
+        "stdoutLines",
+        "truncation",
+        "reused"
+      ]
+    },
+    "strategies": [
+      {
+        "strategy": "raise maxOutputBytes to 1 MiB",
+        "available": true,
+        "calls": 2,
+        "found": true,
+        "initialResponseTokens": 3369,
+        "recoveryTokens": 405652,
+        "totalTokens": 409021,
+        "recoveryResponseChars": 1033666,
+        "wallMsMedian": 135.44,
+        "initialMsMedian": 59.53,
+        "recoveryMsMedian": 74.29,
+        "initialHasNeedle": false,
+        "initialOutputIdPresent": false,
+        "recoveryIsError": false,
+        "recoverySample": "{\"alias\":\"local\",\"ok\":true,\"exitCode\":0,\"stdout\":\"2026/11/18 14:00:00 [info] 4242#4242: *100000 upstream ok page=0 request: \\\"GET /v1/orders?page=0 HTTP/1.1\\\" host: \\\"api.example.com\\\" latency=12ms\\n2026/11/18 14:00:01 [info] 4242#4242: *100001 upstream ok page=1 request: \\\"GET /v1/orders?page=1 HTT",
+        "samplesMs": [
+          135.44,
+          152.07,
+          127.42
+        ]
+      },
+      {
+        "strategy": "shell grep -n 'needle-7f3a' big.log",
+        "available": true,
+        "calls": 2,
+        "found": true,
+        "initialResponseTokens": 3369,
+        "recoveryTokens": 114,
+        "totalTokens": 3483,
+        "recoveryResponseChars": 336,
+        "wallMsMedian": 30.94,
+        "initialMsMedian": 17.61,
+        "recoveryMsMedian": 13.51,
+        "initialHasNeedle": false,
+        "initialOutputIdPresent": false,
+        "recoveryIsError": false,
+        "recoverySample": "{\"alias\":\"local\",\"ok\":true,\"exitCode\":0,\"stdout\":\"3342:2026/11/18 14:02:30 [error] 4242#4242: *125000 upstream request failed: ERROR needle-7f3a code=42 while reading response header from upstream, client: 203.0.113.42, server: api.example.com, request: \\\"GET /v1/orders?page=2500 HTTP/1.1\\\", host: \\",
+        "samplesMs": [
+          30.94,
+          43.47,
+          26.87
+        ]
+      },
+      {
+        "strategy": "read_output {id, grep: 'needle'}",
+        "available": false,
+        "note": "read_output tool is not present in tools/list on this tree",
+        "calls": 2,
+        "found": false,
+        "initialResponseTokens": 3369,
+        "recoveryTokens": null,
+        "totalTokens": null,
+        "wallMsMedian": null,
+        "initialMsMedian": null,
+        "recoveryMsMedian": null,
+        "initialHasNeedle": false,
+        "initialOutputIdPresent": false
+      }
+    ]
+  }
+}
