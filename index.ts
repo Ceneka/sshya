@@ -236,7 +236,7 @@ program
 
 program
   .command('print [alias]')
-  .description('Print an SSH connection by alias')
+  .description('Print a ready-to-run ssh command for a connection')
   .option('--json', 'Machine-readable JSON output')
   .action(async (alias: string | undefined, options: { json?: boolean }) => {
     const { printConnectionsPrompt } = await import('./src/helpers/connection');
