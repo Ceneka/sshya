@@ -35,6 +35,10 @@ let previousSshBin: string | undefined;
 let previousScpBin: string | undefined;
 let previousHostKeyChecking: string | undefined;
 let previousLockStore: string | undefined;
+let previousSpillDir: string | undefined;
+let previousSpill: string | undefined;
+let previousSpillMax: string | undefined;
+let previousSpillTtl: string | undefined;
 
 const seed = (specs: Array<{ alias: string; readonly?: boolean }>): void => {
   for (const spec of specs) {
@@ -128,14 +132,22 @@ beforeEach(() => {
   previousScpBin = process.env.SSHYA_SCP_BIN;
   previousHostKeyChecking = process.env.SSHYA_HOST_KEY_CHECKING;
   previousLockStore = process.env.SSHYA_MCP_LOCK_STORE;
+  previousSpillDir = process.env.SSHYA_SPILL_DIR;
+  previousSpill = process.env.SSHYA_SPILL;
+  previousSpillMax = process.env.SSHYA_SPILL_MAX;
+  previousSpillTtl = process.env.SSHYA_SPILL_TTL;
 
   process.env.SSHYA_DB = path.join(tempDir, `sshm-${storeCounter}-${Date.now()}.json`);
+  process.env.SSHYA_SPILL_DIR = path.join(tempDir, `spill-${storeCounter}-${Date.now()}`);
   delete process.env.SSHYA_MCP_ALLOW;
   delete process.env.SSHYA_MCP_READ_ONLY;
   delete process.env.SSHYA_MCP_LOCK_STORE;
   delete process.env.SSHYA_HOST_KEY_CHECKING;
   delete process.env.SSHYA_SSH_BIN;
   delete process.env.SSHYA_SCP_BIN;
+  delete process.env.SSHYA_SPILL;
+  delete process.env.SSHYA_SPILL_MAX;
+  delete process.env.SSHYA_SPILL_TTL;
   initDB();
 });
 
@@ -155,6 +167,10 @@ afterEach(() => {
   restore('SSHYA_SCP_BIN', previousScpBin);
   restore('SSHYA_HOST_KEY_CHECKING', previousHostKeyChecking);
   restore('SSHYA_MCP_LOCK_STORE', previousLockStore);
+  restore('SSHYA_SPILL_DIR', previousSpillDir);
+  restore('SSHYA_SPILL', previousSpill);
+  restore('SSHYA_SPILL_MAX', previousSpillMax);
+  restore('SSHYA_SPILL_TTL', previousSpillTtl);
 });
 
 describe('MCP policy helpers', () => {
@@ -393,7 +409,7 @@ describe('MCP read-only mode', () => {
       for (const hidden of ['add_connection', 'update_connection', 'remove_connection', 'import_connections', 'write_remote_file']) {
         expect(tools).not.toContain(hidden);
       }
-      for (const present of ['list_connections', 'get_connection', 'test_connection', 'run_command', 'run_on_many', 'copy_file', 'print_ssh_command']) {
+      for (const present of ['list_connections', 'get_connection', 'test_connection', 'run_command', 'run_on_many', 'read_output', 'copy_file', 'print_ssh_command']) {
         expect(tools).toContain(present);
       }
 
@@ -502,7 +518,7 @@ describe('MCP store lock', () => {
       for (const hidden of ['add_connection', 'update_connection', 'remove_connection', 'import_connections']) {
         expect(tools).not.toContain(hidden);
       }
-      for (const present of ['run_command', 'run_on_many', 'write_remote_file', 'replace_in_remote_file', 'copy_file']) {
+      for (const present of ['run_command', 'run_on_many', 'read_output', 'write_remote_file', 'replace_in_remote_file', 'copy_file']) {
         expect(tools).toContain(present);
       }
 
@@ -842,6 +858,36 @@ describe('MCP run_on_many filters', () => {
       expect(result.data.results[0]?.alias).toBe('long1');
       expect(result.data.results[0]?.matchMayHaveMissed).toBe(true);
       expect(result.data.results[0]?.stdoutTruncated).toBe(true);
+    });
+  });
+
+  test('a truncated host carries its own outputId and read_output finds the middle', async () => {
+    process.env.SSHYA_SSH_BIN = manyScript();
+    seed([{ alias: 'long1' }]);
+
+    await withServer({}, async (client) => {
+      const result = await callJson<{
+        results: Array<{ alias: string; outputId?: string; matchMayHaveMissed?: boolean }>;
+      }>(client, 'run_on_many', {
+        aliases: ['long1'],
+        command: 'check',
+        concurrency: 1,
+        maxOutputBytes: 100,
+        match: 'MATCH',
+      });
+
+      const row = result.data.results[0]!;
+      expect(row.alias).toBe('long1');
+      expect(row.matchMayHaveMissed).toBe(true);
+      expect(row.outputId).toMatch(/^o[a-z0-9]{6,32}$/);
+
+      const found = await callJson<{ matches: number; content: string }>(client, 'read_output', {
+        id: row.outputId!,
+        grep: 'MATCH',
+      });
+      expect(found.isError).toBe(false);
+      expect(found.data.matches).toBe(1);
+      expect(found.data.content).toContain('MATCH');
     });
   });
 
@@ -1408,10 +1454,10 @@ describe('MCP tool budget', () => {
     await withServer({}, async (client) => {
       const list = await client.listTools();
       const raw = JSON.stringify(list);
-      // ~2,650 tokens at chars/4 for 17 tools (10,622 chars when set). Tool
+      // ~2,830 tokens at chars/4 for 18 tools (11,315 chars when set). Tool
       // descriptions are one short sentence and details live in sshya://guide;
       // raise this deliberately.
-      expect(raw.length).toBeLessThanOrEqual(10_700);
+      expect(raw.length).toBeLessThanOrEqual(11_400);
       expect(raw).toContain('"additionalProperties":false');
 
       const runCommand = list.tools.find(tool => tool.name === 'run_command');
@@ -1419,6 +1465,143 @@ describe('MCP tool budget', () => {
       const properties = (runCommand!.inputSchema as { properties?: Record<string, unknown> }).properties;
       expect(properties).not.toHaveProperty('tail');
       expect(properties?.truncate).toBeDefined();
+    });
+  });
+});
+
+describe('MCP output spill', () => {
+  test('run_command spills large output and read_output greps the middle', async () => {
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'ssh-spill-big.sh',
+      "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"log line %05d padding padding\\n\", i; print \"NEEDLE-middle-42\"; for (i = 0; i < 20000; i++) printf \"tail line %05d padding\\n\", i }'",
+    );
+    seed([{ alias: 'web' }]);
+
+    await withServer({}, async (client) => {
+      const run = await callJson<{
+        ok: boolean;
+        stdoutTruncated?: boolean;
+        outputId?: string;
+        hint?: string;
+        stdout?: string;
+      }>(client, 'run_command', {
+        alias: 'web',
+        command: 'big',
+        reuse: false,
+      });
+
+      expect(run.isError).toBe(false);
+      expect(run.data.ok).toBe(true);
+      expect(run.data.stdoutTruncated).toBe(true);
+      expect(run.data.outputId).toMatch(/^o[a-z0-9]{6,32}$/);
+      const id = run.data.outputId!;
+      expect(run.data.stdout).toContain(`read_output id=${id}`);
+      expect(run.data.hint).toContain('read_output');
+      expect(run.data.hint).toContain('grep');
+      expect(run.data.hint).toContain('offset');
+
+      const grep = await callJson<{
+        ok: boolean;
+        matches: number;
+        content: string;
+        totalLines: number;
+      }>(client, 'read_output', { id, grep: 'NEEDLE-middle-42', context: 1 });
+      expect(grep.isError).toBe(false);
+      expect(grep.data.ok).toBe(true);
+      expect(grep.data.matches).toBe(1);
+      expect(grep.data.totalLines).toBe(40001);
+      expect(grep.data.content).toContain('20001\tNEEDLE-middle-42');
+      expect(grep.data.content).toContain('20000\tlog line 19999 padding padding');
+      expect(grep.data.content).toContain('20002\ttail line 00000 padding');
+
+      const first = await callJson<{
+        content: string;
+        totalLines: number;
+        hasMore: boolean;
+        nextOffset?: number;
+      }>(client, 'read_output', { id, offset: 1, limit: 2 });
+      expect(first.data.totalLines).toBe(40001);
+      expect(first.data.content).toBe('1\tlog line 00000 padding padding\n2\tlog line 00001 padding padding');
+      expect(first.data.hasMore).toBe(true);
+      expect(first.data.nextOffset).toBe(3);
+
+      const last = await callJson<{ content: string; startLine: number; endLine: number }>(
+        client,
+        'read_output',
+        { id, tail: 2 },
+      );
+      expect(last.data.startLine).toBe(40000);
+      expect(last.data.endLine).toBe(40001);
+      expect(last.data.content).toContain('40001\ttail line 19999 padding');
+
+      const noStderr = await callJson<ToolError>(client, 'read_output', { id, stream: 'stderr' });
+      expect(noStderr.isError).toBe(true);
+      expect(noStderr.data.errorKind).toBe('output_not_found');
+    });
+  });
+
+  test('read_output works in read-only and lock-store modes and enforces the alias allowlist', async () => {
+    process.env.SSHYA_SSH_BIN = writeScript(
+      'ssh-spill-small.sh',
+      "awk 'BEGIN { for (i = 0; i < 500; i++) printf \"x padding %03d\\n\", i }'",
+    );
+    seed([{ alias: 'web' }, { alias: 'other' }]);
+    let id = '';
+
+    await withServer({}, async (client) => {
+      const run = await callJson<{ outputId?: string }>(client, 'run_command', {
+        alias: 'web',
+        command: 'big',
+        reuse: false,
+        maxOutputBytes: 64,
+      });
+      expect(run.data.outputId).toBeDefined();
+      id = run.data.outputId!;
+
+      const badRegex = await callJson<ToolError>(client, 'read_output', { id, grep: '(' });
+      expect(badRegex.isError).toBe(true);
+      expect(badRegex.data.errorKind).toBe('invalid_pattern');
+
+      const both = await callJson<ToolError>(client, 'read_output', { id, offset: 1, tail: 1 });
+      expect(both.isError).toBe(true);
+      expect(both.data.errorKind).toBe('invalid_input');
+
+      const unknown = await callJson<ToolError & { hint?: string }>(client, 'read_output', {
+        id: 'omissing0001',
+      });
+      expect(unknown.isError).toBe(true);
+      expect(unknown.data.errorKind).toBe('output_not_found');
+      expect(unknown.data.hint).toContain('SSHYA_SPILL_TTL');
+
+      const badId = await callJson<ToolError>(client, 'read_output', { id: '../etc/passwd' });
+      expect(badId.isError).toBe(true);
+      expect(badId.data.errorKind).toBe('invalid_input');
+
+      const strict = await client.callTool({ name: 'read_output', arguments: { id, bogus: true } });
+      expect(strict.isError).toBe(true);
+      expect(((strict.content ?? []) as Array<{ text?: string }>)[0]?.text).toContain('Unrecognized key');
+    });
+
+    await withServer({ readOnly: true }, async (client) => {
+      expect(await toolNames(client)).toContain('read_output');
+      const read = await callJson<{ ok: boolean; content: string }>(client, 'read_output', {
+        id,
+        offset: 1,
+        limit: 1,
+      });
+      expect(read.isError).toBe(false);
+      expect(read.data.ok).toBe(true);
+      expect(read.data.content).toBe('1\tx padding 000');
+    });
+
+    await withServer({ lockStore: true }, async (client) => {
+      expect(await toolNames(client)).toContain('read_output');
+    });
+
+    await withServer({ aliases: ['other'] }, async (client) => {
+      const denied = await callJson<ToolError>(client, 'read_output', { id });
+      expect(denied.isError).toBe(true);
+      expect(denied.data.errorKind).toBe('alias_not_allowed');
     });
   });
 });

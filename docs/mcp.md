@@ -70,7 +70,7 @@ Add an `env` block with `SSHYA_DB` to keep an agent on its own connection store:
 
 ## Tools
 
-The default server exposes 17 tools. Mutating tools are absent in read-only mode; see [security.md](./security.md) for all guardrails.
+The default server exposes 18 tools. Mutating tools are absent in read-only mode; see [security.md](./security.md) for all guardrails.
 
 | Tool | What it does | Read-only mode |
 | --- | --- | --- |
@@ -82,6 +82,7 @@ The default server exposes 17 tools. Mutating tools are absent in read-only mode
 | `test_connection` | Runs a cheap `true` probe over SSH and reports success, duration, and pool reuse. | available |
 | `run_command` | Runs one non-interactive command on one connection with bounded output. | available (but `secretFiles` is refused) |
 | `run_on_many` | Fans one command out to up to 50 unique aliases with bounded concurrency. | available (but `secretFiles` is refused) |
+| `read_output` | Pages or greps saved full output from a truncated run without re-running it. | available |
 | `read_remote_file` | Reads numbered line ranges of a remote text file with byte caps. | available |
 | `list_remote_dir` | Lists one remote directory level with type/size/mtime/mode and symlink targets. | available |
 | `replace_in_remote_file` | Replaces exact text in a remote file atomically after verifying occurrence counts. | removed |
@@ -109,7 +110,9 @@ Tool arguments use strict schemas: unknown keys fail with an InvalidParams error
 
 Output defaults to 8 KiB stdout + 4 KiB stderr in `headtail` mode (first half + last half). `maxOutputBytes` raises the stdout cap (up to 1 MiB; the CLI's deprecated `--tail` alias is not exposed over MCP), and `truncate: "head" | "tail" | "headtail"` chooses which part survives. Narrow large logs with `grep`, `sed -n`, or `tail -n` instead of raising the cap.
 
-`run_on_many` shares a 2 MiB aggregate stdout budget across hosts: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`.
+When a stream is truncated, its full raw output is saved locally and the result carries `outputId` (the truncation marker and `hint` name it). Call `read_output` with that id to page (`offset`/`limit` or `tail`) or `grep` (JavaScript regex, optional `context` 0-20 lines around matches with `--` between groups) instead of re-running the command. `stream` defaults to `stdout`, `limit` to 200 (max 2000), and `maxBytes` to 8 KiB (max 256 KiB); replies use numbered `${line}\t${text}` lines with `totalLines`/`startLine`/`endLine`/`hasMore`/`nextOffset` (or `matches` for grep) and `truncated: true` when capped. Saved outputs live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (secret-redacted, 0600, `SSHYA_SPILL_TTL` default 24h), follow the alias allowlist, and return `output_not_found` after expiry or cleanup. Small outputs never touch disk; `SSHYA_SPILL=0` disables spilling.
+
+`run_on_many` shares a 2 MiB aggregate stdout budget across hosts: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`, and each truncated host carries its own `outputId`.
 
 ## `run_on_many` (fleet)
 

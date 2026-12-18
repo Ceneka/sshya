@@ -9,7 +9,7 @@ sshya wraps your system OpenSSH. Install with `npm install -g sshya` (Node.js >=
 - [README](https://github.com/Ceneka/sshya/blob/main/README.md): Overview, quick start, MCP setup, features, and one-click install links.
 - [Getting started](https://github.com/Ceneka/sshya/blob/main/docs/getting-started.md): Install, add connections, connect, copy, and import/export.
 - [Using sshya from agents](https://github.com/Ceneka/sshya/blob/main/docs/agents.md): Execution model, JSON output shape, error kinds, timeouts, secrets, and scripting.
-- [MCP server](https://github.com/Ceneka/sshya/blob/main/docs/mcp.md): Client setup, 17 tools, resources, compact replies, file tools, and opt-in feedback.
+- [MCP server](https://github.com/Ceneka/sshya/blob/main/docs/mcp.md): Client setup, 18 tools, resources, compact replies, file tools, saved output paging, and opt-in feedback.
 - [Security & guardrails](https://github.com/Ceneka/sshya/blob/main/docs/security.md): Allowlists, read-only and lock-store modes, host keys, secrets, and limits.
 - [Configuration](https://github.com/Ceneka/sshya/blob/main/docs/configuration.md): Environment variables, file locations, and the connection format.
 - [Agent Skill](https://github.com/Ceneka/sshya/blob/main/skills/sshya/SKILL.md): Concise rules, recipes, and error handling for shell-capable agents.

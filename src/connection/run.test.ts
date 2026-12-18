@@ -19,6 +19,8 @@ const connection: Connection = {
 
 let previousSshBinary: string | undefined;
 let previousJson: string | undefined;
+let previousSpillDir: string | undefined;
+let previousSpill: string | undefined;
 let tempDir: string;
 let cliCounter = 0;
 
@@ -89,8 +91,12 @@ const isAlive = (pid: number): boolean => {
 beforeAll(() => {
   previousSshBinary = process.env.SSHYA_SSH_BIN;
   previousJson = process.env.SSHYA_JSON;
+  previousSpillDir = process.env.SSHYA_SPILL_DIR;
+  previousSpill = process.env.SSHYA_SPILL;
   delete process.env.SSHYA_JSON;
+  delete process.env.SSHYA_SPILL;
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sshya-run-test-'));
+  process.env.SSHYA_SPILL_DIR = path.join(tempDir, 'spill-out');
 });
 
 afterAll(() => {
@@ -103,6 +109,16 @@ afterAll(() => {
     delete process.env.SSHYA_JSON;
   } else {
     process.env.SSHYA_JSON = previousJson;
+  }
+  if (previousSpillDir === undefined) {
+    delete process.env.SSHYA_SPILL_DIR;
+  } else {
+    process.env.SSHYA_SPILL_DIR = previousSpillDir;
+  }
+  if (previousSpill === undefined) {
+    delete process.env.SSHYA_SPILL;
+  } else {
+    process.env.SSHYA_SPILL = previousSpill;
   }
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
@@ -201,8 +217,8 @@ describe('executeSshCommand', () => {
     expect(result.stderrBytes).toBe(2000);
     expect(result.stderrTruncated).toBe(true);
     expect(result.truncation).toBe('headtail');
-    expect(result.stderr).toContain('[... sshya: 0 lines / 1.9 KiB omitted ...]');
-    expect(result.stderr.length).toBeLessThan(200);
+    expect(result.stderr).toContain('[... sshya: 0 lines / 1.9 KiB omitted');
+    expect(result.stderr.length).toBeLessThan(300);
   });
 
   test('kills the process and reports a timeout', async () => {
@@ -822,6 +838,109 @@ describe('run CLI for agents', () => {
     expect(result.stdout).toContain('run|exec [options] <alias> [command...]');
     expect(result.stdout).toContain('sshya run web -- uptime');
     expect(result.stdout).toContain('sshya run web ls -la');
+  });
+});
+
+describe('output CLI', () => {
+  test('run --json spills truncated output and output reads, lists, and clears it', () => {
+    const spillDir = path.join(tempDir, 'cli-spill');
+    const ssh = writeScript(
+      'cli-spill.sh',
+      "awk 'BEGIN { for (i = 0; i < 1500; i++) printf \"line-%04d\\n\", i; print \"NEEDLE-middle\"; for (i = 1501; i < 3000; i++) printf \"line-%04d\\n\", i }'",
+    );
+    const db = writeCliDb();
+    const run = runCli(
+      ['run', 'prod-api', '--json', '--no-reuse', '--max-output', '128', '--', 'big'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: db, SSHYA_SPILL_DIR: spillDir },
+    );
+
+    expect(run.status).toBe(0);
+    const payload = JSON.parse(run.stdout) as {
+      ok: boolean;
+      outputId?: string;
+      stdoutTruncated: boolean;
+      stdoutPath?: string;
+      stderrPath?: string;
+      hint?: string;
+      stdout: string;
+    };
+    expect(payload.ok).toBe(true);
+    expect(payload.stdoutTruncated).toBe(true);
+    expect(payload.outputId).toMatch(/^o[a-z0-9]{6,32}$/);
+    const id = payload.outputId!;
+    expect(payload.stdoutPath).toBe(path.resolve(spillDir, `${id}.stdout`));
+    expect(payload.stderrPath).toBeUndefined();
+    expect(fs.existsSync(payload.stdoutPath!)).toBe(true);
+    expect(payload.stdout).toContain(`read_output id=${id}`);
+    expect(payload.stdout).toContain(`sshya output ${id}`);
+    expect(payload.hint).toContain('read_output');
+    expect(payload.hint).toContain('grep');
+    expect(payload.hint).toContain('offset');
+
+    const grep = runCli(['output', id, '--grep', 'NEEDLE', '--json'], undefined, { SSHYA_SPILL_DIR: spillDir });
+    expect(grep.status).toBe(0);
+    const grepPayload = JSON.parse(grep.stdout) as {
+      ok: boolean;
+      matches: number;
+      content: string;
+      totalLines: number;
+    };
+    expect(grepPayload.ok).toBe(true);
+    expect(grepPayload.matches).toBe(1);
+    expect(grepPayload.totalLines).toBe(3000);
+    expect(grepPayload.content).toContain('1501\tNEEDLE-middle');
+
+    const range = runCli(
+      ['output', id, '--offset', '1500', '--limit', '3', '--json'],
+      undefined,
+      { SSHYA_SPILL_DIR: spillDir },
+    );
+    expect(range.status).toBe(0);
+    const rangePayload = JSON.parse(range.stdout) as {
+      content: string;
+      startLine: number;
+      endLine: number;
+      hasMore: boolean;
+      nextOffset?: number;
+    };
+    expect(rangePayload.startLine).toBe(1500);
+    expect(rangePayload.endLine).toBe(1502);
+    expect(rangePayload.hasMore).toBe(true);
+    expect(rangePayload.nextOffset).toBe(1503);
+    expect(rangePayload.content).toContain('1501\tNEEDLE-middle');
+
+    const raw = runCli(['output', id], undefined, { SSHYA_SPILL_DIR: spillDir });
+    expect(raw.status).toBe(0);
+    expect(raw.stdout.startsWith('line-0000\n')).toBe(true);
+    expect(raw.stdout).toContain('NEEDLE-middle');
+    expect(raw.stdout).toContain('line-2999\n');
+
+    const listed = runCli(['output', 'list', '--json'], undefined, { SSHYA_SPILL_DIR: spillDir });
+    const listPayload = JSON.parse(listed.stdout) as Array<{
+      id: string;
+      alias: string;
+      stdoutLines: number;
+    }>;
+    expect(listPayload).toHaveLength(1);
+    expect(listPayload[0]).toMatchObject({ id, alias: 'prod-api', stdoutLines: 3000 });
+
+    const missing = runCli(['output', 'omissing00001', '--json'], undefined, { SSHYA_SPILL_DIR: spillDir });
+    expect(missing.status).toBe(1);
+    const missingPayload = JSON.parse(missing.stdout) as {
+      ok: boolean;
+      errorKind: string;
+      hint?: string;
+    };
+    expect(missingPayload.ok).toBe(false);
+    expect(missingPayload.errorKind).toBe('output_not_found');
+    expect(missingPayload.hint).toContain('SSHYA_SPILL_TTL');
+
+    const cleared = runCli(['output', 'clear', '--json'], undefined, { SSHYA_SPILL_DIR: spillDir });
+    expect(cleared.status).toBe(0);
+    expect(JSON.parse(cleared.stdout)).toEqual({ ok: true, removed: 1 });
+    const listedAfter = runCli(['output', 'list', '--json'], undefined, { SSHYA_SPILL_DIR: spillDir });
+    expect(JSON.parse(listedAfter.stdout)).toEqual([]);
   });
 });
 

@@ -1,4 +1,6 @@
 import { spawn, type StdioOptions } from 'child_process';
+import fs from 'fs';
+import path from 'path';
 import chalk from '../lib/color';
 import { recordConnectionUsage, type Connection } from '../database';
 import { ByteCapture, defaultMaxOutputBytes, type CaptureMode } from '../helpers/capture';
@@ -15,6 +17,7 @@ import {
   secretTtyError,
   type SecretValue,
 } from '../helpers/secrets';
+import { createOutputSpill, spillPaths } from '../helpers/spill';
 import { clampTimeoutMs } from '../helpers/timer';
 import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 
@@ -105,6 +108,10 @@ export interface RunResult {
   reused: boolean;
   /** True when secret values were replaced in captured stdout/stderr. */
   secretsRedacted?: boolean;
+  /** Saved full output id for a truncated capture (see read_output / `sshya output`). */
+  outputId?: string;
+  /** True when the spilled copy stopped at the SSHYA_SPILL_MAX cap. */
+  spillTruncated?: boolean;
   errorKind?: SshErrorKind;
   hint?: string;
 }
@@ -195,8 +202,13 @@ export const executeSshCommand = async (
     args.push(remoteCommand);
   }
 
+  const outputSpill = mode === 'capture' ? createOutputSpill(connection.alias) : undefined;
   const stdoutCapture = mode === 'capture'
-    ? new ByteCapture({ maxBytes: maxOutputBytes, mode: outputMode })
+    ? new ByteCapture({
+      maxBytes: maxOutputBytes,
+      mode: outputMode,
+      ...(outputSpill ? { spill: outputSpill.stream('stdout') } : {}),
+    })
     : undefined;
   const stdoutChunks: Buffer[] = [];
   let stdoutBuffered = 0;
@@ -204,6 +216,7 @@ export const executeSshCommand = async (
   const stderrCapture = new ByteCapture({
     maxBytes: stderrMaxOutputBytes,
     mode: outputMode,
+    ...(outputSpill ? { spill: outputSpill.stream('stderr') } : {}),
   });
 
   // `--no-stdin` wins over the user's stdin. Secrets still need a pipe so
@@ -349,6 +362,19 @@ export const executeSshCommand = async (
         stderrCapture.write(`[sshya] timed out after ${timeoutMs} ms\n`);
       }
 
+      const stdoutBytes = stdoutCapture?.totalBytes ?? 0;
+      const stderrBytes = stderrCapture.totalBytes;
+      const stdoutLines = stdoutCapture?.lineCount ?? 0;
+      const stderrLines = stderrCapture.lineCount;
+      // Finalize (close, redact, write meta) before rendering markers so the
+      // outputId in the marker only appears when the saved copy is readable.
+      const spillSummary = outputSpill?.finish({
+        exitCode,
+        stdoutBytes,
+        stderrBytes,
+        stdoutLines,
+        stderrLines,
+      }, secrets) ?? {};
       const rawStdout = stdoutCapture?.text() ?? '';
       const rawStderr = stderrCapture.text();
       const stdoutTruncated = stdoutCapture?.truncated ?? false;
@@ -380,6 +406,13 @@ export const executeSshCommand = async (
         stderr = stderrResult.text;
         secretsRedacted = stdoutResult.redacted || stderrResult.redacted;
       }
+      const outputId = spillSummary.outputId;
+      let hint = failure?.hint;
+      if (outputId) {
+        const retrieval = `Output was truncated; use read_output with grep or offset on outputId ${outputId} instead of re-running the command.`
+          + (spillSummary.spillTruncated ? ' The saved copy was capped at SSHYA_SPILL_MAX.' : '');
+        hint = hint ? `${hint} ${retrieval}` : retrieval;
+      }
 
       resolve({
         ok,
@@ -393,10 +426,10 @@ export const executeSshCommand = async (
         stdout,
         stderr,
         ...(keepStdoutBytes ? { stdoutBuffer: Buffer.concat(stdoutChunks) } : {}),
-        stdoutBytes: stdoutCapture?.totalBytes ?? 0,
-        stderrBytes: stderrCapture.totalBytes,
-        stdoutLines: stdoutCapture?.lineCount ?? 0,
-        stderrLines: stderrCapture.lineCount,
+        stdoutBytes,
+        stderrBytes,
+        stdoutLines,
+        stderrLines,
         stdoutTruncated,
         stderrTruncated,
         ...(stdoutTruncated || stderrTruncated ? { truncation: outputMode } : {}),
@@ -406,7 +439,10 @@ export const executeSshCommand = async (
         timeoutMs: timeoutMs ?? null,
         reused,
         ...(secretsRedacted ? { secretsRedacted: true } : {}),
-        ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
+        ...(outputId ? { outputId } : {}),
+        ...(spillSummary.spillTruncated ? { spillTruncated: true } : {}),
+        ...(failure ? { errorKind: failure.kind } : {}),
+        ...(hint ? { hint } : {}),
       });
     };
 
@@ -546,7 +582,19 @@ export async function runConnectionPrompt(
   );
 
   if (json) {
-    printJson(result);
+    if (result.outputId) {
+      const payload: Record<string, unknown> = { ...result };
+      const paths = spillPaths(result.outputId);
+      if (fs.existsSync(paths.stdout)) {
+        payload.stdoutPath = path.resolve(paths.stdout);
+      }
+      if (fs.existsSync(paths.stderr)) {
+        payload.stderrPath = path.resolve(paths.stderr);
+      }
+      printJson(payload);
+    } else {
+      printJson(result);
+    }
   } else if (result.timedOut) {
     console.error(chalk.red(`Command timed out after ${result.timeoutMs}ms`));
     if (result.hint) {

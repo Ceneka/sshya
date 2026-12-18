@@ -35,6 +35,8 @@ Every JSON result reports:
 
 Non-JSON runs stream stdout untouched and are not truncated. The MCP tools default to 8 KiB stdout + 4 KiB stderr in `headtail` mode; see [mcp.md](./mcp.md).
 
+When a captured stream is truncated, the full raw bytes are saved locally and the result carries `outputId` (the marker and `hint` name it), plus absolute `stdoutPath`/`stderrPath` for the existing spill files in CLI `--json`. Do not re-run the command to see the middle: use `read_output` over MCP or `sshya output <id>` on the CLI (`--grep`, `--context`, `--offset`/`--limit`, `--tail`, `--stream`). Small outputs never touch disk; saved outputs are secret-redacted, expire after `SSHYA_SPILL_TTL` seconds (default 24h), and live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (override with `SSHYA_SPILL_DIR`, disable with `SSHYA_SPILL=0`). `sshya output list` and `sshya output clear` inspect and remove saved outputs.
+
 ## Example JSON result
 
 `sshya run web --json -- uptime` returns a `RunResult` object like this:

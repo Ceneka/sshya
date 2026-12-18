@@ -61,7 +61,7 @@ sshya copy -r web ./dist /var/www
 claude mcp add sshya -- npx -y sshya mcp
 ```
 
-- 17 MCP tools: run commands, fan out to a fleet, read, grep and edit remote files
+- 18 MCP tools: run commands, fan out to a fleet, read, grep and edit remote files, page saved output
 - Bounded output, stable `errorKind` + `hint`, nothing can hang on a prompt
 - Pooled connections: calls after the first take 5–20 ms
 - Allowlists, read-only mode, and secrets that never enter the transcript
@@ -79,7 +79,7 @@ over your system OpenSSH that fixes the parts agents struggle with:
 | The agent needs to… | With plain `ssh` | With sshya |
 | --- | --- | --- |
 | Run a command | Can hang forever on a password, host-key, or sudo prompt | `BatchMode`, no TTY, and a default timeout: it always returns |
-| Read the output | A noisy command floods the context window | Capped at 16 KiB per stream, keeping the head **and** the tail, with byte and line counts |
+| Read the output | A noisy command floods the context window | Capped at 16 KiB per stream, keeping the head **and** the tail, with byte and line counts; the full stream is spilled locally so `read_output` / `sshya output` can grep or page it without re-running |
 | Understand a failure | `Permission denied (publickey)`, good luck | `"errorKind": "auth"` plus a `hint` with the next step |
 | Run many commands | A full handshake every call (~150 ms to seconds) | A pooled `ControlMaster`: 5–20 ms, `"reused": true` |
 | Edit one line in a config | `cat` the whole file, rewrite it, upload it back | `replace_in_remote_file`: exact match, count check, atomic rename |
@@ -179,13 +179,35 @@ Scope the server before handing it to a model:
 These are guardrails, not a sandbox: `run_command` still runs as the SSH user.
 Read [Security & guardrails](docs/security.md) before giving an agent production access.
 
+## Read truncated output without re-running
+
+When a captured stream exceeds its cap, sshya keeps the full raw output locally
+and puts its id in the truncation marker, in JSON (`outputId`, plus absolute
+`stdoutPath`/`stderrPath` in CLI `--json`), and in the `hint`:
+
+```bash
+sshya run web --json -- journalctl -u api --no-pager
+# ... "outputId": "omx...", "hint": "... use read_output with grep or offset ..."
+sshya output omx... --grep ERROR --context 2
+sshya output omx... --offset 500 --limit 50
+sshya output list
+sshya output clear
+```
+
+Over MCP, call `read_output` with that id (`grep`, `offset`/`limit`, or `tail`)
+instead of running the command again. Small outputs never touch disk; saved
+outputs live under `$XDG_RUNTIME_DIR/sshya-<uid>/out` (mode 0600, 24h default
+TTL via `SSHYA_SPILL_TTL`, 64 MiB per stream via `SSHYA_SPILL_MAX`), respect the
+alias allowlist, and are secret-redacted like captured output. Set
+`SSHYA_SPILL=0` to disable spilling.
+
 ## Features
 
 - **Connect fast.** `s` fuzzy picker ordered by recent use, `s <alias>`, optional fzf, interactive or one-shot `add`.
 - **Remote execution.** `run` with JSON output, timeouts (exit `124`), stdin forwarding, and `--tty` when you need one.
 - **File transfer.** `copy` over scp/SFTP with literal remote paths, `--download`, `--recursive`.
 - **Connection pooling.** Transparent OpenSSH `ControlMaster`; `sshya pool list|close` to inspect it.
-- **17 MCP tools.** `run_command`, `run_on_many`, `read_remote_file`, `list_remote_dir`, `grep_remote`, `stat_remote`, `replace_in_remote_file`, `write_remote_file`, `copy_file`, and connection management.
+- **18 MCP tools.** `run_command`, `run_on_many`, `read_output`, `read_remote_file`, `list_remote_dir`, `grep_remote`, `stat_remote`, `replace_in_remote_file`, `write_remote_file`, `copy_file`, and connection management.
 - **Secrets done right.** `--secret-file` / `--secret-env` / `secretFiles` deliver values over stdin, never argv, with output redaction.
 - **Diagnostics.** `doctor --probe` checks binaries, keys, the agent, the pool, and every alias in parallel.
 - **Safe store.** Plain JSON at `~/.sshya/sshm.json`, atomic writes, file locking, import/export with conflict strategies.

@@ -43,6 +43,7 @@ const autoSync = (): Promise<unknown> => {
 };
 import { CallLog, FEEDBACK_NOTE, instrumentToolCalls, registerReportTool } from './feedback';
 import { registerFileTools, buildAtomicWriteCommand, parseAtomicWriteError } from './fileTools';
+import { registerOutputTools } from './outputTools';
 import { aliasNotFound, aliasSuggestions } from './aliasErrors';
 import { resolveMcpPolicy, type McpPolicy, type McpPolicyOptions } from './policy';
 
@@ -182,6 +183,8 @@ type RunLike = {
   truncation?: string;
   secretsRedacted?: boolean;
   matchMayHaveMissed?: boolean;
+  outputId?: string;
+  spillTruncated?: boolean;
 };
 
 /** A timeout only stops waiting locally; the remote command is not aborted. */
@@ -233,6 +236,8 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
   }
 
   if (result.truncation !== undefined) out.truncation = result.truncation;
+  if (result.outputId !== undefined) out.outputId = result.outputId;
+  if (result.spillTruncated === true) out.spillTruncated = true;
   if (result.reused === true) out.reused = true;
   if (result.secretsRedacted === true) out.secretsRedacted = true;
   if (result.matchMayHaveMissed === true) out.matchMayHaveMissed = true;
@@ -1101,6 +1106,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   }
 
   await registerFileTools(server, policy);
+  await registerOutputTools(server, policy);
 
   server.registerResource(
     'connections',
@@ -1152,10 +1158,10 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Tools',
           policy.readOnly
-            ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
+            ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_output, read_remote_file, list_remote_dir, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
             : policy.lockStore
-              ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.'
-              : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
+              ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_output, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.'
+              : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_output, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
           '- Store and execution tool arguments are strict: unknown keys fail instead of silently using defaults. run_command and run_on_many no longer accept the deprecated `tail` key; use `truncate: "tail"`.',
           '',
           '## Mental model',
@@ -1174,7 +1180,8 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Output',
           '- stdout and stderr are capped per stream. Defaults: 8 KiB stdout kept as head+tail (first half + last half) and 4 KiB stderr. Byte/line counters, `*Truncated`, and `truncation` (`head`|`tail`|`headtail`) are reported only when a stream was cut.',
-          '- To see more, narrow the command first: `grep`, `sed -n "200,240p"`, or `| tail -n 100`. `truncate` only chooses which part survives; it does not add `tail -n`. Raise `maxOutputBytes` when the extra output is genuinely needed.',
+          '- When a stream is cut, the full raw bytes are saved locally under an `outputId` (the truncation marker and the result `hint` both name it). Use `read_output` with `id` to page (`offset`/`limit` or `tail`) or `grep` (JavaScript regex) with `context` (0-20 lines around matches; groups separated by `--`) instead of re-running the command. `stream` defaults to `stdout` (`stderr` for stderr); defaults are 200 lines and 8 KiB, capped at 2000 lines and 256 KiB (`maxBytes`). Outputs expire after `SSHYA_SPILL_TTL` (default 24h) and unknown ids return `output_not_found`; `read_output` follows the alias allowlist of the saved run.',
+          '- To see more inline, narrow the command first: `grep`, `sed -n "200,240p"`, or `| tail -n 100`. `truncate` only chooses which part survives; it does not add `tail -n`. Raise `maxOutputBytes` when the extra output is genuinely needed.',
           '- `run_command` caps `maxOutputBytes` at 1 MiB. `run_on_many` also shares a 2 MiB aggregate budget: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`.',
           '- MCP defaults to `concurrency: 8` (capped by the host count) and derives `ConnectTimeout` from `timeoutMs`.',
           '',
@@ -1185,7 +1192,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- Captured stdout/stderr replace secret values (>= 4 bytes; multiline secrets also replace non-empty lines >= 8 bytes) with `[REDACTED:NAME]` and report `secretsRedacted: true`. `secretFiles` is incompatible with `tty: true` (`errorKind: "invalid_input"`), and read-only mode refuses it (`errorKind: "read_only"`).',
           '',
           '## Failure handling',
-          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
+          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, `output_not_found`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
           '- An unknown alias returns `errorKind: "alias_not_found"` with up to three `suggestions`; fix the alias and retry, never execute against a suggestion automatically.',
           '- Read `hint` before retrying. Common fixes: `acceptNewHostKey: true` for first contact, a corrected `keyPath`, a different port, or `tty: true` when sudo needs a terminal. Prefer passwordless `sudo -n` for agents.',
           '- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host.',

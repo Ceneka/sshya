@@ -12,6 +12,10 @@ This reference lists every environment variable, where sshya stores its files, a
 | `SSHYA_CONTROL_PERSIST` | `300` | Seconds a pooled master stays alive |
 | `SSHYA_CONTROL_DIR` | `$XDG_RUNTIME_DIR/sshya-<uid>/pool` | Socket directory |
 | `SSHYA_MAX_OUTPUT` | `16384` | Default CLI/JSON per-stream capture cap (supports `64k`); MCP caps are separate |
+| `SSHYA_SPILL` | on | `0` disables saving full output from truncated captures |
+| `SSHYA_SPILL_DIR` | `$XDG_RUNTIME_DIR/sshya-<uid>/out` | Directory for saved truncated outputs (0600 in 0700) |
+| `SSHYA_SPILL_MAX` | `64m` | Per-stream cap on the saved spill copy (then `spillTruncated: true`) |
+| `SSHYA_SPILL_TTL` | `86400` | Seconds before saved outputs are cleaned up (`0` disables age cleanup) |
 | `SSHYA_HOST_KEY_CHECKING` | ssh default | `strict`, `accept-new`, or `ask` |
 | `SSHYA_SSH_BIN` / `SSHYA_SCP_BIN` | `ssh` / `scp` | Alternate binaries |
 | `SSHYA_MCP_ALLOW` | unset | Alias allowlist for `sshya mcp` (comma-separated, supports `*`/`?` globs; an empty value denies every alias) |
@@ -40,6 +44,7 @@ All paths are relative to the directory of the connection store (`~/.sshya` by d
 | `~/.sshya/reports.jsonl` | Opt-in agent problem reports (one JSON object per line), mode 0600; created only when feedback is enabled and used. |
 | `~/.sshya/keys/id_ed25519` (+ `.pub`) | Device key sshya generates when a linked server has no usable local key; also created/used by `sshya link`. |
 | `$XDG_RUNTIME_DIR/sshya-<uid>/pool` | ControlMaster sockets for warm connections (mode 0700). Overridden by `SSHYA_CONTROL_DIR`; falls back to the temp directory when `XDG_RUNTIME_DIR` is unset. |
+| `$XDG_RUNTIME_DIR/sshya-<uid>/out` | Saved full streams (`o<id>.stdout`/`.stderr`) and metadata (`.json`) for truncated captures, mode 0600 in a 0700 directory (`SSHYA_SPILL_DIR` overrides). |
 
 Both link files and the store are written atomically with restrictive permissions; a corrupt JSON file is left in place and repaired by the next successful write.
 

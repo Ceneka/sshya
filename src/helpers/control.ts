@@ -19,15 +19,23 @@ const currentUid = (): number => (typeof process.getuid === 'function' ? process
 
 export const isMultiplexingSupported = (): boolean => process.platform !== 'win32';
 
+/**
+ * Per-user runtime directory under `$XDG_RUNTIME_DIR` (or the temp dir). The
+ * connection pool (`pool`) and truncated-output spills (`out`) share it.
+ */
+export const getRuntimeBaseDir = (): string => {
+  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
+  const base = runtimeDir && runtimeDir.length > 0 ? runtimeDir : os.tmpdir();
+  return path.join(base, `sshya-${currentUid()}`);
+};
+
 export const getControlDir = (): string => {
   const override = process.env.SSHYA_CONTROL_DIR?.trim();
   if (override) {
     return path.resolve(override);
   }
 
-  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
-  const base = runtimeDir && runtimeDir.length > 0 ? runtimeDir : os.tmpdir();
-  return path.join(base, `sshya-${currentUid()}`, 'pool');
+  return path.join(getRuntimeBaseDir(), 'pool');
 };
 
 /**
