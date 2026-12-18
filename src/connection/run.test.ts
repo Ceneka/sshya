@@ -819,6 +819,103 @@ describe('signal forwarding', () => {
       {
         cwd: repoRoot,
         env: cliEnv({ SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() }),
+    expect(result.stdout).toContain('run|exec [options] <alias> [command...]');
+    expect(result.stdout).toContain('sshya run web -- uptime');
+    expect(result.stdout).toContain('sshya run web ls -la');
+  });
+});
+
+describe('run CLI argv parsing', () => {
+  const nextOut = (): string => {
+    cliCounter += 1;
+    return path.join(tempDir, `argv-${cliCounter}.txt`);
+  };
+  const recordingSsh = (name: string, out: string): string =>
+    writeScript(name, `for last; do :; done\nprintf '%s' "$last" > '${out}'\nexit 0`);
+
+  test('runs a command with flags without requiring --', () => {
+    const out = nextOut();
+    const ssh = recordingSsh('argv-ls.sh', out);
+    const result = runCli(
+      ['run', 'prod-api', '--json', '--no-reuse', 'ls', '-la'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout) as { ok: boolean; command: string; remoteCommand: string };
+    expect(payload.ok).toBe(true);
+    expect(payload.command).toBe('ls -la');
+    expect(payload.remoteCommand).toBe('ls -la');
+    expect(fs.readFileSync(out, 'utf8')).toBe('ls -la');
+  });
+
+  test('keeps sshya options between the alias and the command', () => {
+    const out = nextOut();
+    const ssh = recordingSsh('argv-tail.sh', out);
+    const result = runCli(
+      ['run', 'prod-api', '--json', '--no-reuse', '--timeout', '30', 'tail', '-n', '50', '/var/log/syslog'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout) as {
+      ok: boolean;
+      command: string;
+      remoteCommand: string;
+      timeoutMs: number | null;
+    };
+    expect(payload.ok).toBe(true);
+    expect(payload.timeoutMs).toBe(30_000);
+    expect(payload.command).toBe('tail -n 50 /var/log/syslog');
+    expect(payload.remoteCommand).toBe('tail -n 50 /var/log/syslog');
+    expect(fs.readFileSync(out, 'utf8')).toBe('tail -n 50 /var/log/syslog');
+  });
+
+  test('treats flags after the first command token as part of the remote command', () => {
+    const out = nextOut();
+    const ssh = recordingSsh('argv-after.sh', out);
+    const result = runCli(
+      ['run', 'prod-api', '--json', '--no-reuse', 'ls', '--tty'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout) as { ok: boolean; command: string; remoteCommand: string };
+    expect(payload.ok).toBe(true);
+    expect(payload.command).toBe('ls --tty');
+    expect(payload.remoteCommand).toBe('ls --tty');
+    expect(fs.readFileSync(out, 'utf8')).toBe('ls --tty');
+
+    const jsonAfterOut = nextOut();
+    const jsonAfterSsh = recordingSsh('argv-after-json.sh', jsonAfterOut);
+    const nonJson = runCli(
+      ['run', 'prod-api', '--no-reuse', 'ls', '--json'],
+      undefined,
+      { SSHYA_SSH_BIN: jsonAfterSsh, SSHYA_DB: writeCliDb() },
+    );
+    expect(nonJson.status).toBe(0);
+    expect(nonJson.stdout).toBe('');
+    expect(fs.readFileSync(jsonAfterOut, 'utf8')).toBe('ls --json');
+  });
+
+  test('supports the exec alias and --opt=value forms', () => {
+    const out = nextOut();
+    const ssh = recordingSsh('argv-exec.sh', out);
+    const result = runCli(
+      ['exec', 'prod-api', '--json', '--no-reuse', '--max-output=64k', 'echo', 'hi'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout) as { ok: boolean; command: string; remoteCommand: string };
+    expect(payload.ok).toBe(true);
+    expect(payload.command).toBe('echo hi');
+    expect(payload.remoteCommand).toBe('echo hi');
+    expect(fs.readFileSync(out, 'utf8')).toBe('echo hi');
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       },

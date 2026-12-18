@@ -6,6 +6,7 @@ import { Command, InvalidArgumentError } from 'commander';
 import pkg from './package.json' with { type: "json" };
 import { parseByteSize, type CaptureMode } from './src/helpers/capture';
 import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
+import { insertRunCommandSeparator, optionSpecsFor } from './src/helpers/runArgs';
 import type { HostKeyChecking } from './src/helpers/ssh';
 import { linkConfigured } from './src/link/configured';
 import { failCommand, jsonEnabled, printJson } from './src/output';
@@ -19,6 +20,17 @@ const version = pkg?.version ?? '1.0.0';
 // delivering SIGINT to run/connect/copy.
 
 const program = new Command();
+let commanderErrorsSuppressed = false;
+program.exitOverride();
+program.configureOutput({
+  // JSON mode reports parse errors as a structured payload from the catch
+  // below; human mode keeps Commander's usual stderr message.
+  writeErr: (text) => {
+    if (!commanderErrorsSuppressed) {
+      process.stderr.write(text);
+    }
+  },
+});
 
 // The store opens lazily inside the command module: `readDB()` tolerates a
 // missing file and the atomic writer creates the directory, so `--version`,
@@ -131,10 +143,11 @@ program
     return connectConnectionPrompt(alias);
   });
 
-program
+const runCommand = program
   .command('run <alias> [command...]')
   .aliases(['exec'])
   .description('Run a non-interactive command over a stored connection')
+  .usage('[options] <alias> [command...]')
   .option('--tty', 'Allocate a remote TTY')
   .option('--allow-password', 'Allow SSH to prompt for a password (BatchMode off)')
   .option('--connect-timeout <seconds>', 'SSH ConnectTimeout in seconds', '10')
@@ -152,6 +165,11 @@ program
   .option('--json', 'Machine-readable JSON output')
   .addHelpText('after', `
 Secrets:
+Examples:
+  sshya run web -- uptime
+  sshya run web ls -la
+  sshya run web --timeout 30 --json tail -n 50 /var/log/syslog
+
   --secret-file NAME=PATH      read one local file into $NAME on the remote (repeatable)
   --secret-env NAME[=LOCALVAR] forward local env LOCALVAR (default NAME) as $NAME (repeatable)
   One trailing newline is stripped from files; max 16 secrets, 64 KiB each,
@@ -204,6 +222,10 @@ program
   .description('Copy files using a stored SSH connection')
   .option('-d, --download', 'Copy from the remote host to a local destination')
   .option('-r, --recursive', 'Copy directories recursively')
+const RUN_OPTION_SPECS = optionSpecsFor(runCommand);
+const RUN_COMMAND_NAMES = [runCommand.name(), ...runCommand.aliases()];
+const ROOT_OPTION_SPECS = optionSpecsFor(program);
+
   .option('-p, --preserve', 'Preserve modification times, access times, and modes')
   .option('--timeout <seconds>', 'Abort the transfer after this many seconds (0 disables the 300s non-interactive default)', parseTimeoutSeconds)
   .option('--no-reuse', 'Open a fresh connection instead of reusing the pooled one')
@@ -551,11 +573,52 @@ export function normalizeUserArgs(rawArgv: string[]): string[] {
 async function runFromProcess() {
   // Clean Bun compile shim arguments (e.g., "bun run index.ts") when running the compiled binary
   const rawArgs = process.argv.slice(2);
-  const userArgs = normalizeUserArgs(rawArgs);
+  const normalizedArgs = normalizeUserArgs(rawArgs);
+  // `run web ls -la`: insert `--` before the remote command so its flags are
+  // not parsed as sshya options; existing `--` separators stay untouched.
+  const userArgs = insertRunCommandSeparator(
+    normalizedArgs,
+    RUN_OPTION_SPECS,
+    RUN_COMMAND_NAMES,
+    ROOT_OPTION_SPECS,
+  );
+  const wantsJson = argvRequestsJson(userArgs);
+  commanderErrorsSuppressed = wantsJson;
   // The MCP server owns stdout: leave EPIPE handling to the protocol/server
   // instead of tearing the process down from a stream listener.
   if (userArgs[0] !== 'mcp') {
     installPipeErrorHandlers();
+const argvRequestsJson = (argv: string[]): boolean => {
+  if (jsonEnabled()) {
+    return true;
+  }
+  for (const token of argv) {
+    if (token === '--') {
+      return false;
+    }
+    if (token === '--json') {
+      return true;
+    }
+  }
+  return false;
+};
+
+const usageCommandFor = (argv: string[]): string => {
+  for (const token of argv) {
+    if (token === '--') {
+      break;
+    }
+    if (token.startsWith('-')) {
+      continue;
+    }
+    const match = program.commands.find(
+      command => command.name() === token || command.aliases().includes(token),
+    );
+    return match ? `sshya ${token}` : 'sshya';
+  }
+  return 'sshya';
+};
+
   }
   // Reconstruct argv array expected by commander: [node, script, ...userArgs]
   const argvForCommander: string[] = [process.argv[0] ?? '', process.argv[1] ?? '', ...userArgs];
