@@ -6,6 +6,7 @@ import {
   buildRemoteCommandLine,
   buildSshArgs,
 } from './ssh';
+import { buildSecretsPreamble } from './secrets';
 import { parseByteSize } from './capture';
 import type { Connection } from '../database';
 
@@ -111,6 +112,27 @@ describe('buildRemoteCommandLine', () => {
     expect(result.status).not.toBe(0);
     expect(result.stdout).toBe('');
     expect(result.stderr).toContain('cd');
+  });
+
+  test('places the secrets preamble before the cd guard and command', () => {
+    const preamble = buildSecretsPreamble([{ name: 'TOKEN' }, { name: 'OTHER' }]);
+    const line = buildRemoteCommandLine(
+      { ...connection, remote_path: '/srv/app' },
+      'echo "$TOKEN"',
+      { secrets: [{ name: 'TOKEN' }, { name: 'OTHER' }] },
+    );
+    expect(line).toBe(`${preamble}\ncd -- /srv/app || exit 1\necho "$TOKEN"`);
+    expect(line.indexOf('unset __sshya_n')).toBeLessThan(line.indexOf('cd --'));
+  });
+
+  test('keeps the preamble before the command when cwd is skipped', () => {
+    const preamble = buildSecretsPreamble([{ name: 'TOKEN' }]);
+    const line = buildRemoteCommandLine(
+      { ...connection, remote_path: '/srv/app' },
+      'printf %s "$TOKEN"',
+      { cwd: false, secrets: [{ name: 'TOKEN' }] },
+    );
+    expect(line).toBe(`${preamble}\nprintf %s "$TOKEN"`);
   });
 });
 

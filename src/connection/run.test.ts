@@ -6,6 +6,7 @@ import path from 'path';
 import { Readable } from 'stream';
 import { DEFAULT_RUN_TIMEOUT_MS, executeSshCommand, resolveRunTimeoutMs } from './run';
 import { MAX_TIMEOUT_MS } from '../helpers/timer';
+import { SecretError } from '../helpers/secrets';
 import type { Connection } from '../database';
 
 const connection: Connection = {
@@ -28,6 +29,10 @@ const writeScript = (name: string, body: string): string => {
   fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   return file;
 };
+
+/** Fake ssh that executes the remote command line locally with sh -c. */
+const writeExecSsh = (name: string): string =>
+  writeScript(name, 'for last; do :; done\nexec sh -c "$last"');
 
 const writeCliDb = (): string => {
   cliCounter += 1;
@@ -323,6 +328,88 @@ describe('executeSshCommand', () => {
   });
 });
 
+describe('executeSshCommand secrets', () => {
+  test('exports secrets over stdin, keeps user stdin, and redacts captured output', async () => {
+    process.env.SSHYA_SSH_BIN = writeExecSsh('secrets-exec.sh');
+
+    const result = await executeSshCommand(connection, 'printf "out:%s" "$TOKEN"; cat', {
+      reuse: false,
+      secrets: [{ name: 'TOKEN', value: 's3cr3t-token' }],
+      stdin: Buffer.from('payload\n'),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.stdout).toBe('out:[REDACTED:TOKEN]payload\n');
+    expect(result.secretsRedacted).toBe(true);
+    expect(result.remoteCommand).not.toContain('s3cr3t-token');
+  });
+
+  test('streams a readable stdin after the header and redacts stderr', async () => {
+    process.env.SSHYA_SSH_BIN = writeExecSsh('secrets-stream.sh');
+
+    const result = await executeSshCommand(
+      connection,
+      'test "$TOKEN" = tokenvalue && cat; printf "%s" "$TOKEN" >&2',
+      {
+        reuse: false,
+        secrets: [{ name: 'TOKEN', value: 'tokenvalue' }],
+        stdinStream: Readable.from(['chunk1\n', 'chunk2\n']),
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.stdout).toBe('chunk1\nchunk2\n');
+    expect(result.stderr).toBe('[REDACTED:TOKEN]');
+    expect(result.secretsRedacted).toBe(true);
+  });
+
+  test('does not redact values shorter than 4 bytes', async () => {
+    process.env.SSHYA_SSH_BIN = writeExecSsh('secrets-short.sh');
+
+    const result = await executeSshCommand(connection, 'printf "%s" "$TOKEN"', {
+      reuse: false,
+      secrets: [{ name: 'TOKEN', value: 'abc' }],
+      stdin: 'ignored',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.stdout).toBe('abc');
+    expect(result.secretsRedacted).toBeUndefined();
+  });
+
+  test('noStdin still sends the secret header and closes the user stdin', async () => {
+    process.env.SSHYA_SSH_BIN = writeExecSsh('secrets-nostdin.sh');
+
+    const result = await executeSshCommand(connection, 'test "$TOKEN" = tok && cat', {
+      reuse: false,
+      secrets: [{ name: 'TOKEN', value: 'tok' }],
+      noStdin: true,
+      stdinStream: Readable.from(['hola\n']),
+      stdin: 'also-dropped',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.stdout).toBe('');
+  });
+
+  test('rejects secrets with tty: true', async () => {
+    let error: unknown;
+    try {
+      await executeSshCommand(connection, 'true', {
+        reuse: false,
+        tty: true,
+        secrets: [{ name: 'TOKEN', value: 'tok' }],
+      });
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(SecretError);
+    expect((error as SecretError).errorKind).toBe('invalid_input');
+    expect((error as SecretError).hint).toContain('tty');
+  });
+});
+
 describe('resolveRunTimeoutMs', () => {
   test('defaults to 120s for JSON or non-TTY output', () => {
     expect(resolveRunTimeoutMs(undefined, { json: true, stdoutIsTTY: true })).toBe(DEFAULT_RUN_TIMEOUT_MS);
@@ -543,6 +630,170 @@ describe('run CLI for agents', () => {
     const payload = JSON.parse(result.stdout) as { timedOut: boolean; errorKind?: string };
     expect(payload.timedOut).toBe(true);
     expect(payload.errorKind).toBe('timeout');
+  });
+
+  test('--secret-file strips one newline, exports $NAME, and redacts JSON output', () => {
+    const ssh = writeExecSsh('cli-secrets-exec.sh');
+    const secretFile = path.join(tempDir, 'cli-token.txt');
+    fs.writeFileSync(secretFile, 'tok-from-file\n');
+
+    const result = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse',
+        '--secret-file', `TOKEN=${secretFile}`,
+        '--', 'test "${#TOKEN}" = 13 && printf "%s" "$TOKEN"',
+      ],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout) as {
+      ok: boolean;
+      stdout: string;
+      secretsRedacted?: boolean;
+    };
+    expect(payload.ok).toBe(true);
+    expect(payload.stdout).toBe('[REDACTED:TOKEN]');
+    expect(payload.secretsRedacted).toBe(true);
+    expect(result.stdout).not.toContain('tok-from-file');
+  });
+
+  test('--secret-env forwards a local env var and fails on a missing one', () => {
+    const ssh = writeExecSsh('cli-secrets-env.sh');
+    const db = writeCliDb();
+
+    const ok = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse',
+        '--secret-env', 'TOKEN=LOCAL_TOKEN',
+        '--', 'test "$TOKEN" = env-secret-value && printf ok',
+      ],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: db, LOCAL_TOKEN: 'env-secret-value' },
+    );
+    expect(ok.status).toBe(0);
+    const okPayload = JSON.parse(ok.stdout) as { ok: boolean; stdout: string; secretsRedacted?: boolean };
+    expect(okPayload.ok).toBe(true);
+    expect(okPayload.stdout).toBe('ok');
+    expect(okPayload.secretsRedacted).toBeUndefined();
+
+    const missing = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse',
+        '--secret-env', 'TOKEN=NOT_SET_FOR_SSHYA',
+        '--', 'true',
+      ],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: db },
+    );
+    expect(missing.status).toBe(1);
+    const missingPayload = JSON.parse(missing.stdout) as { ok: boolean; error: string; errorKind: string };
+    expect(missingPayload.ok).toBe(false);
+    expect(missingPayload.errorKind).toBe('invalid_input');
+    expect(missingPayload.error).toContain('NOT_SET_FOR_SSHYA');
+    expect(missing.stderr).toBe('');
+  });
+
+  test('a missing secret file returns invalid_input with the path and no content', () => {
+    const ssh = writeExecSsh('cli-secrets-missing.sh');
+    const missingFile = path.join(tempDir, 'missing-cli-token.txt');
+
+    const result = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse',
+        '--secret-file', `TOKEN=${missingFile}`,
+        '--', 'true',
+      ],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(1);
+    const payload = JSON.parse(result.stdout) as { ok: boolean; error: string; errorKind: string };
+    expect(payload.ok).toBe(false);
+    expect(payload.errorKind).toBe('invalid_input');
+    expect(payload.error).toContain(missingFile);
+    expect(result.stderr).toBe('');
+  });
+
+  test('--tty with secrets is rejected with invalid_input and a hint', () => {
+    const ssh = writeExecSsh('cli-secrets-tty.sh');
+    const secretFile = path.join(tempDir, 'cli-tty-token.txt');
+    fs.writeFileSync(secretFile, 'tty-secret\n');
+
+    const result = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse', '--tty',
+        '--secret-file', `TOKEN=${secretFile}`,
+        '--', 'true',
+      ],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+
+    expect(result.status).toBe(1);
+    const payload = JSON.parse(result.stdout) as {
+      ok: boolean;
+      error: string;
+      errorKind: string;
+      hint?: string;
+    };
+    expect(payload.ok).toBe(false);
+    expect(payload.errorKind).toBe('invalid_input');
+    expect(payload.hint).toContain('tty');
+    expect(result.stderr).toBe('');
+  });
+
+  test('piped stdin is forwarded after the secret header, and --no-stdin drops it', () => {
+    const ssh = writeExecSsh('cli-secrets-stdin.sh');
+    const secretFile = path.join(tempDir, 'cli-stdin-token.txt');
+    fs.writeFileSync(secretFile, 'tok\n');
+    const db = writeCliDb();
+
+    const forwarded = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse',
+        '--secret-file', `TOKEN=${secretFile}`,
+        '--', 'test "$TOKEN" = tok && cat',
+      ],
+      'hola\n',
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: db },
+    );
+    expect(forwarded.status).toBe(0);
+    const forwardedPayload = JSON.parse(forwarded.stdout) as { ok: boolean; stdout: string };
+    expect(forwardedPayload.ok).toBe(true);
+    expect(forwardedPayload.stdout).toBe('hola\n');
+
+    const dropped = runCli(
+      [
+        'run', 'prod-api', '--json', '--no-reuse', '--no-stdin',
+        '--secret-file', `TOKEN=${secretFile}`,
+        '--', 'test "$TOKEN" = tok && cat',
+      ],
+      'hola\n',
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: db },
+    );
+    expect(dropped.status).toBe(0);
+    const droppedPayload = JSON.parse(dropped.stdout) as { ok: boolean; stdout: string };
+    expect(droppedPayload.ok).toBe(true);
+    expect(droppedPayload.stdout).toBe('');
+  });
+
+  test('run --help shows the Secrets block', () => {
+    const result = spawnSync(process.execPath, [path.resolve(repoRoot, 'index.ts'), 'run', '--help'], {
+      cwd: repoRoot,
+      env: cliEnv({}),
+      encoding: 'utf8',
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('Secrets:');
+    expect(result.stdout).toContain('--secret-file NAME=PATH');
+    expect(result.stdout).toContain('--secret-env NAME[=LOCALVAR]');
+    expect(result.stdout).toContain('[REDACTED:NAME]');
+    expect(result.stdout).toContain('single quotes');
+    expect(result.stdout).toContain('--secret-file TOKEN=/path/to/token');
   });
 });
 

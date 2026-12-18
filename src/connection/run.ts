@@ -7,6 +7,14 @@ import { classifySshError, spawnFailure, type SshErrorKind } from '../helpers/er
 import { installSignalForwarding } from '../helpers/signals';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import { buildRemoteCommandLine, buildSshArgs, type HostKeyChecking } from '../helpers/ssh';
+import {
+  SecretError,
+  encodeSecretsHeader,
+  loadCliSecrets,
+  redactSecrets,
+  secretTtyError,
+  type SecretValue,
+} from '../helpers/secrets';
 import { clampTimeoutMs } from '../helpers/timer';
 import { jsonEnabled, printJson } from '../output';
 
@@ -45,6 +53,8 @@ export interface RunOptions {
   stdinStream?: NodeJS.ReadableStream;
   /** Force stdin to be ignored, even when a stream is available. */
   noStdin?: boolean;
+  /** Secrets exported as remote env vars via a length-prefixed stdin preamble. */
+  secrets?: readonly SecretValue[];
   /**
    * Forward SIGINT/SIGTERM/SIGHUP from this process to the ssh client's
    * process group while it runs. CLI-only: the MCP server must never install
@@ -52,6 +62,13 @@ export interface RunOptions {
    */
   forwardSignals?: boolean;
   json?: boolean;
+}
+
+export interface RunPromptOptions extends RunOptions {
+  /** CLI `--secret-file NAME=PATH` specs (repeatable). */
+  secretFiles?: readonly string[];
+  /** CLI `--secret-env NAME[=LOCALVAR]` specs (repeatable). */
+  secretEnvs?: readonly string[];
 }
 
 export interface RunResult {
@@ -84,6 +101,8 @@ export interface RunResult {
   timeoutMs: number | null;
   /** True when the call attached to an already-running ControlMaster. */
   reused: boolean;
+  /** True when secret values were replaced in captured stdout/stderr. */
+  secretsRedacted?: boolean;
   errorKind?: SshErrorKind;
   hint?: string;
 }
@@ -138,13 +157,18 @@ const resolveSshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh
  * Run a command over SSH. Capture mode pipes stdout/stderr for JSON/MCP callers;
  * inherit mode streams straight to the terminal.
  */
-export const executeSshCommand = (
+export const executeSshCommand = async (
   connection: Connection,
   command: string,
   options: RunOptions = {},
   mode: OutputMode = 'capture',
 ): Promise<RunResult> => {
   const startedAt = Date.now();
+  const secrets = options.secrets ?? [];
+  if (secrets.length > 0 && options.tty === true) {
+    throw secretTtyError();
+  }
+  const secretHeader = secrets.length > 0 ? encodeSecretsHeader(secrets) : undefined;
   const maxOutputBytes = options.maxOutputBytes ?? defaultMaxOutputBytes();
   const stderrMaxOutputBytes = Math.min(
     options.stderrMaxOutputBytes ?? maxOutputBytes,
@@ -164,7 +188,7 @@ export const executeSshCommand = (
     hostKeyChecking: options.hostKeyChecking,
   });
 
-  const remoteCommand = buildRemoteCommandLine(connection, command, { cwd: options.cwd });
+  const remoteCommand = buildRemoteCommandLine(connection, command, { cwd: options.cwd, secrets });
   if (remoteCommand) {
     args.push(remoteCommand);
   }
@@ -180,12 +204,15 @@ export const executeSshCommand = (
     mode: outputMode,
   });
 
-  // `--no-stdin` wins over everything else. Otherwise inline bytes and a
-  // readable stream both need a pipe; interactive mode inherits the terminal.
+  // `--no-stdin` wins over the user's stdin. Secrets still need a pipe so
+  // their length-prefixed header can be written before the command runs;
+  // otherwise inline bytes and a readable stream both need a pipe and
+  // interactive mode inherits the terminal.
   const noStdin = options.noStdin === true;
   const hasInlineStdin = !noStdin && options.stdin !== undefined;
   const hasStdinStream = !noStdin && options.stdinStream !== undefined;
-  const stdinMode = hasInlineStdin || hasStdinStream
+  const hasSecrets = secretHeader !== undefined;
+  const stdinMode = hasSecrets || hasInlineStdin || hasStdinStream
     ? 'pipe'
     : mode === 'inherit' ? 'inherit' : 'ignore';
   const stdio: StdioOptions = mode === 'inherit'
@@ -245,25 +272,26 @@ export const executeSshCommand = (
 
     let activeStdinStream: NodeJS.ReadableStream | undefined;
 
-    if (hasInlineStdin) {
-      const childStdin = child.stdin;
-      // The remote command can exit before it reads the payload (permission
-      // denied, early failure). Writing the rest then raises EPIPE; swallow it
-      // instead of crashing the CLI/MCP process with an unhandled 'error'.
-      childStdin?.on('error', () => {});
-      childStdin?.end(options.stdin);
-    } else if (hasStdinStream && options.stdinStream) {
-      activeStdinStream = options.stdinStream;
+    if (hasSecrets || hasInlineStdin || hasStdinStream) {
       const childStdin = child.stdin;
       if (childStdin) {
-        // The remote command may exit before the producer finishes writing.
-        // Ignore EPIPE and stop piping instead of surfacing an unhandled error.
+        // The remote command can exit before it reads the payload (permission
+        // denied, early failure). Writing the rest then raises EPIPE; swallow it
+        // instead of crashing the CLI/MCP process with an unhandled 'error'.
         childStdin.on('error', () => {
           activeStdinStream?.unpipe();
         });
-        activeStdinStream.pipe(childStdin);
-      } else {
-        activeStdinStream = undefined;
+        if (secretHeader) {
+          childStdin.write(secretHeader);
+        }
+        if (hasInlineStdin) {
+          childStdin.end(options.stdin);
+        } else if (hasStdinStream && options.stdinStream) {
+          activeStdinStream = options.stdinStream;
+          activeStdinStream.pipe(childStdin);
+        } else {
+          childStdin.end();
+        }
       }
     }
 
@@ -319,8 +347,8 @@ export const executeSshCommand = (
         stderrCapture.write(`[sshya] timed out after ${timeoutMs} ms\n`);
       }
 
-      const stdout = stdoutCapture?.text() ?? '';
-      const stderr = stderrCapture.text();
+      const rawStdout = stdoutCapture?.text() ?? '';
+      const rawStderr = stderrCapture.text();
       const stdoutTruncated = stdoutCapture?.truncated ?? false;
       const stderrTruncated = stderrCapture.truncated;
       const ok = exitCode === 0 && !timedOut;
@@ -332,12 +360,24 @@ export const executeSshCommand = (
         && socketBefore.ctimeMs === socketAfter.ctimeMs;
       const failure = spawnError
         ? spawnFailure(spawnError)
-        : classifySshError(stderr, {
+        : classifySshError(rawStderr, {
           timedOut,
           exitCode,
           timeoutMs,
           connectTimeoutSeconds: options.connectTimeout,
         });
+      // Stream mode (non-JSON CLI) writes straight to inherited stdout/stderr
+      // and is documented as not redacted; only captured output is scrubbed.
+      let stdout = rawStdout;
+      let stderr = rawStderr;
+      let secretsRedacted = false;
+      if (mode === 'capture' && secrets.length > 0) {
+        const stdoutResult = redactSecrets(rawStdout, secrets);
+        const stderrResult = redactSecrets(rawStderr, secrets);
+        stdout = stdoutResult.text;
+        stderr = stderrResult.text;
+        secretsRedacted = stdoutResult.redacted || stderrResult.redacted;
+      }
 
       resolve({
         ok,
@@ -362,6 +402,7 @@ export const executeSshCommand = (
         durationMs: Date.now() - startedAt,
         timeoutMs: timeoutMs ?? null,
         reused,
+        ...(secretsRedacted ? { secretsRedacted: true } : {}),
         ...(failure ? { errorKind: failure.kind, hint: failure.hint } : {}),
       });
     };
@@ -390,8 +431,9 @@ export const executeSshCommand = (
 export async function runConnectionPrompt(
   alias?: string,
   commandParts: string[] = [],
-  options: RunOptions = {},
+  options: RunPromptOptions = {},
 ): Promise<void> {
+  const { secretFiles, secretEnvs, ...runOptions } = options;
   const json = jsonEnabled(options.json);
 
   if (!alias) {
@@ -441,22 +483,55 @@ export async function runConnectionPrompt(
     return;
   }
 
+  let secrets: SecretValue[] = [];
+  const hasSecretInput = (secretFiles?.length ?? 0) > 0 || (secretEnvs?.length ?? 0) > 0;
+  try {
+    if (hasSecretInput && options.tty === true) {
+      throw secretTtyError();
+    }
+    secrets = loadCliSecrets({ secretFiles, secretEnvs });
+  } catch (error) {
+    if (!(error instanceof SecretError)) {
+      throw error;
+    }
+    if (json) {
+      printJson({
+        ok: false,
+        error: error.message,
+        errorKind: error.errorKind,
+        ...(error.hint ? { hint: error.hint } : {}),
+      });
+    } else {
+      console.error(chalk.red(error.message));
+      if (error.hint) {
+        console.error(chalk.grey(`Hint: ${error.hint}`));
+      }
+    }
+    process.exitCode = 1;
+    return;
+  }
+
   recordConnectionUsage(connection.alias);
 
   const mode = json ? 'capture' : 'inherit';
   // In capture mode a non-TTY stdin is usually piped data from a shell
   // pipeline or an agent. Forward it unless --no-stdin was passed. A TTY in
-  // JSON mode stays 'ignore' so the command never waits on a human.
-  const forwardStdin = mode === 'capture' && options.noStdin !== true && !process.stdin.isTTY;
+  // JSON mode stays 'ignore' so the command never waits on a human. With
+  // secrets stdin is a pipe in both modes, so non-TTY input is forwarded in
+  // stream mode too; a TTY is never forwarded (the header closes stdin).
+  const forwardStdin = options.noStdin !== true
+    && !process.stdin.isTTY
+    && (mode === 'capture' || secrets.length > 0);
 
   const result = await executeSshCommand(
     connection,
     command,
     {
-      ...options,
+      ...runOptions,
+      ...(secrets.length > 0 ? { secrets } : {}),
       // JSON capture defaults to head+tail; a terminal run streams stdout and
       // only keeps stderr, so its old head behavior is irrelevant there.
-      ...(options.outputMode === undefined ? { outputMode: json ? 'headtail' : 'head' } : {}),
+      ...(runOptions.outputMode === undefined ? { outputMode: json ? 'headtail' : 'head' } : {}),
       ...(forwardStdin ? { stdinStream: process.stdin } : {}),
       // The CLI owns the terminal: relay Ctrl+C / SIGTERM to the detached ssh
       // client instead of leaving it (and the remote command) running.

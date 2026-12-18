@@ -41,6 +41,16 @@ sshya is designed for agents that call it one command at a time:
 - **No hanging prompts.** `BatchMode=yes`, `-T`, and a connect timeout are on by
   default. Use `--allow-password` only when a human is present. `--tty` allocates
   a remote TTY for commands that need one.
+- **Secrets without argv or transcript leaks.** Pass a local secret to a remote
+  command with `--secret-file NAME=/path` or `--secret-env NAME[=LOCALVAR]`
+  (repeatable; MCP: `secretFiles: { NAME: "/path" }`). sshya strips one trailing
+  newline from files, sends values over stdin before the user's stdin, and
+  exports them as `$NAME` in the remote shell, so they never appear in
+  local/remote argv, `ps`, or the agent transcript. Use single quotes so the
+  remote shell expands `$NAME`. Captured `--json`/MCP output replaces values
+  (>= 4 bytes; multiline lines >= 8 bytes) with `[REDACTED:NAME]` and sets
+  `secretsRedacted: true`; streamed non-JSON output is not redacted.
+  Incompatible with `--tty`/`tty: true`.
 
 ```bash
 # Store a connection in one call (idempotent with --force)
@@ -54,6 +64,9 @@ sshya show web --json
 sshya run web --json -- uptime
 sshya run web --json -- 'journalctl -u nginx | tail -n 50'
 sshya run web --timeout 30 --max-output 256k --json -- 'du -sh /var/*'
+
+# Pass a local secret without putting its value in argv or the transcript
+sshya run web --json --secret-file TOKEN=/path/to/token -- 'curl -H "Authorization: Bearer $TOKEN" https://api'
 
 # First contact with an unknown host key: retry with TOFU
 sshya run web --accept-new-host-key --json -- hostname
@@ -86,6 +99,12 @@ Notes for scripting:
   per-agent workspaces). `SSHYA_JSON=1` forces JSON output.
 - Interactive prompts are still used when you omit flags in a terminal. With no
   TTY, a missing alias or field is an error rather than a hang.
+- Secrets are limited to 16 values of 64 KiB each (no NUL bytes); names match
+  `^[A-Za-z_][A-Za-z0-9_]*$`, cannot start with `__sshya`, and cannot repeat.
+  `--secret-env` errors if the local variable is unset; secret file errors name
+  the path, never the content. Piped stdin (`< file`) is still forwarded after
+  the secret header in `--json` and non-TTY stdout runs; `--no-stdin` drops it.
+  `--tty` is rejected with `invalid_input` when secrets are present.
 
 ### Environment variables
 
@@ -197,6 +216,17 @@ like `run_command`. Failed hosts are never hidden by filters, and a truncated
 stdout with no match is marked `matchMayHaveMissed`. Its aggregate stdout budget
 is 2 MiB, split across the requested hosts.
 
+`run_command` and `run_on_many` accept `secretFiles: { NAME: "/local/path" }`
+(absolute or `~`) instead of putting secret values in `command` or `stdin`,
+which stay in the agent transcript. Files are read once per call (once for the
+whole fleet on `run_on_many`), one trailing newline is stripped, and the value
+reaches the remote shell as `$NAME` over stdin without appearing in argv or
+`ps`. Captured output replaces values with `[REDACTED:NAME]` and reports
+`secretsRedacted: true`; `secretFiles` is incompatible with `tty: true`
+(`invalid_input`) and refused in read-only mode (`read_only`). The
+`sshya://guide` resource has a "Secrets" section with examples and advice to
+single-quote `$NAME` so the remote shell expands it.
+
 `read_remote_file` returns a numbered line range plus the file's total line
 count in one round trip, so agents do not have to `cat` a large file.
 `replace_in_remote_file` replaces an exact string, verifies the occurrence
@@ -245,9 +275,10 @@ SSHYA_MCP_ALLOW='web,stg-*' SSHYA_MCP_READ_ONLY=1 sshya mcp
   without `--lock-store`, an allowed alias can be repointed to another host.
 - `--read-only` / `SSHYA_MCP_READ_ONLY=1` does not register `add_connection`,
   `update_connection`, `remove_connection`, `import_connections`,
-  `write_remote_file`, or `replace_in_remote_file`, and restricts `copy_file` to
-  `direction: "download"`. `read_remote_file`, `grep_remote`, and `stat_remote`
-  remain available.
+  `write_remote_file`, or `replace_in_remote_file`, restricts `copy_file` to
+  `direction: "download"`, and refuses `secretFiles` on `run_command`/
+  `run_on_many` (`errorKind: "read_only"`). `read_remote_file`, `grep_remote`,
+  and `stat_remote` remain available.
 - `--lock-store` / `SSHYA_MCP_LOCK_STORE=1` only removes `add_connection`,
   `update_connection`, `remove_connection`, and `import_connections`. Remote
   execution and all file writes stay available, so an agent can still deploy
@@ -266,9 +297,10 @@ SSHYA_MCP_ALLOW='web,stg-*' SSHYA_MCP_READ_ONLY=1 sshya mcp
   (falling back to first-contact trust).
 
 Read-only mode guards the sshya store against MCP mutations and the remote host
-against uploads. It does **not** sandbox anything: `run_command` and
-`run_on_many` still execute arbitrary commands with the SSH user's permissions,
-and `copy_file` downloads still write local files at the caller-chosen path.
+against uploads (including `run_command`/`run_on_many` `secretFiles`). It does
+**not** sandbox anything: `run_command` and `run_on_many` still execute
+arbitrary commands with the SSH user's permissions, and `copy_file` downloads
+still write local files at the caller-chosen path.
 
 ### Agent feedback (opt-in)
 

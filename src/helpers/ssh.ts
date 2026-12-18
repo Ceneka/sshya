@@ -6,6 +6,7 @@ import {
   reuseEnabled,
 } from './control';
 import { buildRemoteCommand, quoteRemotePath, quoteShellArg } from './shell';
+import { buildSecretsPreamble } from './secrets';
 export { quoteShellArg, quoteRemotePath } from './shell';
 
 export type HostKeyChecking = 'strict' | 'accept-new' | 'ask';
@@ -144,6 +145,12 @@ export const buildSshArgs = (connection: Connection, options: SshArgsOptions = {
 export interface RemoteCommandOptions {
   /** Prefix the command with `cd <remote_path>`. Defaults to true. */
   cwd?: boolean;
+  /**
+   * Secrets loaded from stdin into exported environment variables before the
+   * `cd` guard and command run. Only names are needed here; the values travel
+   * through stdin.
+   */
+  secrets?: readonly { name: string }[];
 }
 
 /**
@@ -155,6 +162,9 @@ export interface RemoteCommandOptions {
  * or exit status as if the directory had been entered. `exit 1` fails the
  * whole shell, keeps cd's own stderr, and leaves the caller's command byte for
  * byte (heredocs and a missing final newline included).
+ *
+ * With secrets, the stdin preamble comes before the `cd` guard and the command
+ * on its own lines, so every `$NAME` is exported before either runs.
  */
 export const buildRemoteCommandLine = (
   connection: Connection,
@@ -163,14 +173,21 @@ export const buildRemoteCommandLine = (
 ): string => {
   const remotePath = connection.remote_path?.trim();
   const hasCommand = command.trim().length > 0;
+  const preamble = options.secrets && options.secrets.length > 0
+    ? buildSecretsPreamble(options.secrets)
+    : '';
 
   if (options.cwd !== false && remotePath) {
     // `--` keeps a path that starts with `-` from being parsed as a cd option.
     const cd = `cd -- ${quoteRemotePath(remotePath)}`;
-    return hasCommand ? `${cd} || exit 1\n${command}` : cd;
+    const cwdCommand = hasCommand ? `${cd} || exit 1\n${command}` : cd;
+    return preamble ? `${preamble}\n${cwdCommand}` : cwdCommand;
   }
 
-  return command;
+  if (!preamble) {
+    return command;
+  }
+  return hasCommand ? `${preamble}\n${command}` : preamble;
 };
 
 /**

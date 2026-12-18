@@ -74,6 +74,11 @@ const parseTruncateMode = (value: string): CaptureMode => {
   return mode;
 };
 
+const collectOption = (value: string, previous: string[] | undefined): string[] => [
+  ...(previous ?? []),
+  value,
+];
+
 /**
  * Validate `run --timeout` before the 120 s safety net is resolved. Falling
  * through to "no timeout" on a typo would silently disable that safety net.
@@ -137,12 +142,27 @@ program
   .option('--no-cwd', 'Do not cd into the connection remote path first')
   .option('--no-reuse', 'Open a fresh connection instead of reusing the pooled one')
   .option('--no-stdin', 'Do not forward piped stdin to the remote command')
+  .option('--secret-file <NAME=PATH>', 'Read a local file into $NAME on the remote (repeatable)', collectOption)
+  .option('--secret-env <NAME[=LOCALVAR]>', 'Forward a local env var (default NAME) as $NAME on the remote (repeatable)', collectOption)
   .option('--max-output <size>', 'Cap captured output per stream (default 16k in --json mode)', parseByteSizeOption)
   .option('--truncate <mode>', 'Where to cut truncated output: head, tail, or headtail (default headtail in --json mode)', parseTruncateMode)
   .option('--tail', 'Deprecated: keep the end when output is truncated (same as --truncate tail)')
   .option('--accept-new-host-key', 'Trust an unknown host key on first contact (TOFU)')
   .option('--strict-host-key', 'Fail if the host key is not already known')
   .option('--json', 'Machine-readable JSON output')
+  .addHelpText('after', `
+Secrets:
+  --secret-file NAME=PATH      read one local file into $NAME on the remote (repeatable)
+  --secret-env NAME[=LOCALVAR] forward local env LOCALVAR (default NAME) as $NAME (repeatable)
+  One trailing newline is stripped from files; max 16 secrets, 64 KiB each,
+  no NUL bytes. Values travel over stdin and are exported as $NAME; they never
+  appear in local or remote argv/ps. Captured --json output replaces values
+  with [REDACTED:NAME] and sets secretsRedacted: true; non-JSON streamed output
+  is not redacted. Piped stdin (< file) is still forwarded after the secret
+  header in --json and non-TTY stdout runs; --no-stdin drops it. Incompatible
+  with --tty. Use single quotes so the remote shell expands $NAME, not yours:
+    sshya run web --json --secret-file TOKEN=/path/to/token -- 'curl -H "Authorization: Bearer $TOKEN" https://api'
+`)
   .action(async (alias: string, commandParts: string[] | undefined, options: {
     tty?: boolean;
     allowPassword?: boolean;
@@ -151,6 +171,8 @@ program
     cwd?: boolean;
     reuse?: boolean;
     stdin?: boolean;
+    secretFile?: string[];
+    secretEnv?: string[];
     maxOutput?: number;
     truncate?: CaptureMode;
     tail?: boolean;
@@ -167,6 +189,8 @@ program
       cwd: options.cwd !== false,
       reuse: options.reuse !== false,
       noStdin: options.stdin === false,
+      secretFiles: options.secretFile,
+      secretEnvs: options.secretEnv,
       maxOutputBytes: options.maxOutput,
       outputMode: options.truncate ?? (options.tail ? 'tail' : undefined),
       hostKeyChecking: await resolveHostKeyChecking(options),

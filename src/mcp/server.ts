@@ -27,6 +27,7 @@ import { DEFAULT_COPY_TIMEOUT_MS, executeCopy } from '../connection/copy';
 import { applyImport } from '../connection/importStore';
 import { executeSshCommand, type RunResult } from '../connection/run';
 import { testConnection } from '../connection/test';
+import { SecretError, loadSecretFiles, secretTtyError, type SecretValue } from '../helpers/secrets';
 import { loadConnectionSchema, type ConnectionInput } from '../schema';
 import { readLinkState } from '../link/config';
 import { autoSync as runAutoSync } from '../link/sync';
@@ -59,8 +60,8 @@ const ok = (data: unknown, isError = false): ToolResult => ({
   ...(isError ? { isError: true } : {}),
 });
 
-const failResult = (message: string, errorKind: string): ToolResult =>
-  ok({ ok: false, errorKind, error: message }, true);
+const failResult = (message: string, errorKind: string, hint?: string): ToolResult =>
+  ok({ ok: false, errorKind, error: message, ...(hint ? { hint } : {}) }, true);
 
 const storeFailure = (err: unknown): ToolResult =>
   err instanceof LinkedConnectionError
@@ -100,8 +101,39 @@ const readonlyConnectionDenial = (alias: string, action: string): ToolResult =>
     'connection_readonly',
   );
 
+const readOnlySecretFilesDenial = (tool: 'run_command' | 'run_on_many'): ToolResult =>
+  failResult(
+    `This MCP server is in read-only mode: ${tool} does not allow secretFiles because they send local file contents to the remote host.`,
+    'read_only',
+  );
+
+const secretTtyDenial = (): ToolResult => {
+  const error = secretTtyError();
+  return failResult(error.message, error.errorKind, error.hint);
+};
+
+const secretFailure = (error: SecretError): ToolResult =>
+  failResult(error.message, error.errorKind, error.hint);
+
+const loadOptionalSecretFiles = (
+  secretFiles: Record<string, string> | undefined,
+): { ok: true; secrets?: SecretValue[] } | { ok: false; result: ToolResult } => {
+  if (secretFiles === undefined) {
+    return { ok: true };
+  }
+  try {
+    const loaded = loadSecretFiles(secretFiles);
+    return { ok: true, ...(loaded.length > 0 ? { secrets: loaded } : {}) };
+  } catch (error) {
+    if (error instanceof SecretError) {
+      return { ok: false, result: secretFailure(error) };
+    }
+    throw error;
+  }
+};
+
 const READ_ONLY_NOTE = [
-  'Read-only mode removes store-mutating tools, refuses replace_in_remote_file and write_remote_file, and restricts copy_file to downloads.',
+  'Read-only mode removes store-mutating tools, refuses replace_in_remote_file, write_remote_file, and run_command/run_on_many secretFiles, and restricts copy_file to downloads.',
   'run_command and run_on_many remain because they are arbitrary remote execution, and copy_file downloads still write local files at the caller-chosen path.',
   'It therefore guards the sshya store against MCP mutations and the remote host against uploads; it does not sandbox the remote host or the local filesystem.',
 ].join(' ');
@@ -148,6 +180,7 @@ type RunLike = {
   signal?: NodeJS.Signals | null;
   reused?: boolean;
   truncation?: string;
+  secretsRedacted?: boolean;
   matchMayHaveMissed?: boolean;
 };
 
@@ -204,6 +237,7 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
 
   if (result.truncation !== undefined) out.truncation = result.truncation;
   if (result.reused === true) out.reused = true;
+  if (result.secretsRedacted === true) out.secretsRedacted = true;
   if (result.matchMayHaveMissed === true) out.matchMayHaveMissed = true;
   return out;
 };
@@ -529,17 +563,29 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         reuse: z.boolean().optional(),
         acceptNewHostKey: z.boolean().optional(),
         stdin: z.string().max(2 * 1024 * 1024).optional(),
+        secretFiles: z.record(z.string(), z.string().min(1)).optional(),
         verbose: z.boolean().optional(),
       }),
     },
-    async ({ alias, command, cwd, tty, timeoutMs, maxOutputBytes, truncate, reuse, acceptNewHostKey, stdin, verbose }) => {
+    async ({ alias, command, cwd, tty, timeoutMs, maxOutputBytes, truncate, reuse, acceptNewHostKey, stdin, secretFiles, verbose }) => {
       if (!policy.isAliasAllowed(alias)) {
         return aliasDenial(policy, alias);
+      }
+      if (policy.readOnly && secretFiles !== undefined) {
+        return readOnlySecretFilesDenial('run_command');
+      }
+      if (tty === true && secretFiles !== undefined && Object.keys(secretFiles).length > 0) {
+        return secretTtyDenial();
       }
 
       const connection = getConnectionByAlias(alias);
       if (!connection) {
         return await aliasNotFound(policy, alias);
+      }
+
+      const secretLoad = loadOptionalSecretFiles(secretFiles);
+      if (!secretLoad.ok) {
+        return secretLoad.result;
       }
 
       recordConnectionUsage(alias);
@@ -558,6 +604,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         reuse: reuse !== false,
         hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
         stdin,
+        ...(secretLoad.secrets ? { secrets: secretLoad.secrets } : {}),
       });
 
       return ok(compactRun(result, verbose === true), !result.ok);
@@ -580,6 +627,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         reuse: z.boolean().optional(),
         acceptNewHostKey: z.boolean().optional(),
         stdin: z.string().max(2 * 1024 * 1024).optional(),
+        secretFiles: z.record(z.string(), z.string().min(1)).optional(),
         failFast: z.boolean().optional(),
         only: z.enum(['all', 'failures']).optional(),
         match: z.string().min(1).optional(),
@@ -598,6 +646,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       reuse,
       acceptNewHostKey,
       stdin,
+      secretFiles,
       failFast,
       only,
       match,
@@ -607,6 +656,12 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
       const deniedAlias = uniqueAliases.find(alias => !policy.isAliasAllowed(alias));
       if (deniedAlias !== undefined) {
         return aliasDenial(policy, deniedAlias);
+      }
+      if (policy.readOnly && secretFiles !== undefined) {
+        return readOnlySecretFilesDenial('run_on_many');
+      }
+      if (tty === true && secretFiles !== undefined && Object.keys(secretFiles).length > 0) {
+        return secretTtyDenial();
       }
 
       // Keep the whole reply under the SDK stdio frame limit. The per-host cap
@@ -629,6 +684,12 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             'invalid_arguments',
           );
         }
+      }
+
+      // Read local secret files once before fanning out to every host.
+      const secretLoad = loadOptionalSecretFiles(secretFiles);
+      if (!secretLoad.ok) {
+        return secretLoad.result;
       }
 
       const results = new Array<RunLike>(uniqueAliases.length);
@@ -673,6 +734,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             reuse: reuse !== false,
             hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
             stdin,
+            ...(secretLoad.secrets ? { secrets: secretLoad.secrets } : {}),
           });
           results[index] = result;
           if (!result.ok && failFast) {
@@ -1119,6 +1181,12 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- `run_command` caps `maxOutputBytes` at 1 MiB. `run_on_many` also shares a 2 MiB aggregate budget: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`.',
           '- MCP defaults to `concurrency: 8` (capped by the host count) and derives `ConnectTimeout` from `timeoutMs`.',
           '',
+          '## Secrets',
+          '- Never put secret values in `command` or `stdin`: both stay in the agent transcript and may appear in remote argv/ps. For `run_command` and `run_on_many`, pass `secretFiles: { NAME: "/local/path" }` (absolute or `~` path) instead; sshya reads the local file, strips one trailing newline, and exports its contents to the remote shell as `$NAME` via a stdin preamble, so the value never appears in argv, ps, or the tool arguments. Inline `stdin` is still forwarded after the secret header.',
+          '- Names must match `^[A-Za-z_][A-Za-z0-9_]*$` and must not start with `__sshya`; at most 16 secrets of 64 KiB each (no NUL bytes). `run_on_many` reads the files once and uses them for every host.',
+          '- Reference the secret as `$NAME` in `command`; the remote shell expands it (for example `curl -H "Authorization: Bearer $NAME" https://api`).',
+          '- Captured stdout/stderr replace secret values (>= 4 bytes; multiline secrets also replace non-empty lines >= 8 bytes) with `[REDACTED:NAME]` and report `secretsRedacted: true`. `secretFiles` is incompatible with `tty: true` (`errorKind: "invalid_input"`), and read-only mode refuses it (`errorKind: "read_only"`).',
+          '',
           '## Failure handling',
           '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
           '- An unknown alias returns `errorKind: "alias_not_found"` with up to three `suggestions`; fix the alias and retry, never execute against a suggestion automatically.',
@@ -1137,7 +1205,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Safety',
           '- Host keys: omitted `acceptNewHostKey` honors `SSHYA_HOST_KEY_CHECKING`, else TOFU (`accept-new`); `true` forces `accept-new`; `false` forces `strict`. File tools follow the same env policy.',
-          '- Read-only mode guards the sshya store against MCP mutations and the remote host against uploads. It does not sandbox anything: run_command and run_on_many can still change anything the SSH user can, and copy_file downloads still write local files at the chosen path.',
+          '- Read-only mode guards the sshya store against MCP mutations and the remote host against uploads (and refuses run_command/run_on_many secretFiles). It does not sandbox anything: run_command and run_on_many can still change anything the SSH user can, and copy_file downloads still write local files at the chosen path.',
           '- `--lock-store`/`SSHYA_MCP_LOCK_STORE=1` removes add/update/remove/import but keeps remote execution and file writes. Use it when the store must stay fixed while agents still deploy.',
           '- Note that `--aliases` filters aliases, not hosts: without `--lock-store`, an agent can repoint an allowed alias to another host.',
           '- Connection details are stored locally in `~/.sshya/sshm.json`; set `SSHYA_DB` to isolate an agent workspace.',
