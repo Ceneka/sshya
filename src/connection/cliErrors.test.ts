@@ -27,16 +27,18 @@ const nextDbPath = (connections?: Connection[]): string => {
 };
 
 const childEnv = (dbPath: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.SSHYA_JSON;
+  delete env.SSHYA_MAX_OUTPUT;
+  delete env.SSHYA_LINK_URL;
+  delete env.SSHYA_LINK_TOKEN;
+  return {
+    ...env,
     SSHYA_DB: dbPath,
     SSHYA_LINK_AUTO: '0',
     SSHYA_REUSE: '0',
     ...extra,
   };
-  delete env.SSHYA_JSON;
-  delete env.SSHYA_MAX_OUTPUT;
-  return env;
 };
 
 const runCli = (args: string[], dbPath: string, extra: Record<string, string> = {}) =>
@@ -150,11 +152,24 @@ describe('strict --timeout parsing', () => {
       ['doctor', '--timeout', '', '--json'],
     ]) {
       const result = runCli(args, dbPath);
+      const payload = JSON.parse(result.stdout) as { ok: boolean; error: string; errorKind?: string; hint?: string };
 
       expect(result.status).toBe(1);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toContain('--timeout');
+      expect(payload.ok).toBe(false);
+      expect(payload.errorKind).toBe('usage');
+      expect(payload.error).toContain('--timeout');
+      expect(payload.hint).toContain('--help');
+      expect(result.stderr).toBe('');
     }
+  });
+
+  test('human mode keeps Commander stderr for invalid option values', () => {
+    const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: '127.0.0.1' }]);
+    const result = runCli(['run', 'web', '--timeout', 'soon', '--', 'true'], dbPath);
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('--timeout');
   });
 });
 
@@ -234,5 +249,158 @@ describe('connect honors SSHYA_SSH_BIN', () => {
 
     expect(result.status).toBe(0);
     expect(fs.readFileSync(marker, 'utf8')).toBe('connected');
+  });
+});
+
+interface FullErrorPayload {
+  ok: boolean;
+  error?: string;
+  errorKind?: string;
+  hint?: string;
+  suggestions?: string[];
+}
+
+describe('alias_not_found JSON contract', () => {
+  test('show/print/update/remove/run/test/copy return errorKind, suggestions, and hint', () => {
+    const dbPath = nextDbPath([
+      { id: 1, alias: 'alpha', user: 'root', host: '127.0.0.1' },
+      { id: 2, alias: 'beta', user: 'root', host: '127.0.0.2' },
+    ]);
+
+    const cases: string[][] = [
+      ['show', 'alph', '--json'],
+      ['print', 'alph', '--json'],
+      ['update', 'alph', '--port', '2222', '--json'],
+      ['remove', 'alph', '--json'],
+      ['run', 'alph', '--json', '--', 'true'],
+      ['test', 'alph', '--json'],
+      ['copy', 'alph', 'local', 'remote', '--json'],
+    ];
+
+    for (const args of cases) {
+      const result = runCli(args, dbPath);
+      const payload = JSON.parse(result.stdout) as FullErrorPayload;
+
+      expect({ args, status: result.status, stderr: result.stderr }).toEqual({
+        args,
+        status: 1,
+        stderr: '',
+      });
+      expect({ args, ok: payload.ok, errorKind: payload.errorKind }).toEqual({
+        args,
+        ok: false,
+        errorKind: 'alias_not_found',
+      });
+      expect(payload.suggestions).toContain('alpha');
+      expect(payload.hint).toBe('Run `sshya list` to see aliases');
+    }
+  });
+});
+
+describe('missing input JSON contract', () => {
+  test('missing arguments return invalid_input with concrete hints', () => {
+    const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: '127.0.0.1' }]);
+    const cases: string[][] = [
+      ['show', '--json'],
+      ['print', '--json'],
+      ['add', '--json'],
+      ['update', '--json'],
+      ['update', 'web', '--json'],
+      ['copy', '--json'],
+      ['run', 'web', '--json'],
+    ];
+
+    for (const args of cases) {
+      const result = runCli(args, dbPath);
+      const payload = JSON.parse(result.stdout) as FullErrorPayload;
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toBe('');
+      expect(payload.ok).toBe(false);
+      expect(payload.errorKind).toBe('invalid_input');
+      expect(payload.hint).toBeTruthy();
+    }
+  });
+});
+
+describe('add duplicate JSON contract', () => {
+  test('returns already_exists and tells CLI users to use --force', () => {
+    const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: '127.0.0.1' }]);
+    const result = runCli(['add', 'web', 'root@127.0.0.2', '--json'], dbPath);
+    const payload = JSON.parse(result.stdout) as FullErrorPayload;
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('');
+    expect(payload.ok).toBe(false);
+    expect(payload.errorKind).toBe('already_exists');
+    expect(payload.error).toContain('already exists');
+    expect(payload.error).not.toContain('overwrite');
+    expect(payload.hint).toBe('Use --force to replace it');
+  });
+});
+
+describe('import invalid input JSON contract', () => {
+  test('malformed JSON, non-array input, and invalid strategy return invalid_input', () => {
+    const dbPath = nextDbPath();
+    const malformed = path.join(tempDir, `malformed-${++counter}.json`);
+    fs.writeFileSync(malformed, '{bad', 'utf8');
+    const objectFile = path.join(tempDir, `object-${++counter}.json`);
+    fs.writeFileSync(objectFile, '{}', 'utf8');
+
+    for (const args of [
+      ['import', malformed, '--json'],
+      ['import', objectFile, '--json'],
+      ['import', malformed, '--strategy', 'bogus', '--json'],
+    ]) {
+      const result = runCli(args, dbPath);
+      const payload = JSON.parse(result.stdout) as FullErrorPayload;
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toBe('');
+      expect(payload.ok).toBe(false);
+      expect(payload.errorKind).toBe('invalid_input');
+      expect(payload.hint).toBeTruthy();
+    }
+  });
+});
+
+describe('Commander parse errors JSON contract', () => {
+  test('unknown option, missing option argument, and unknown command return usage JSON', () => {
+    const dbPath = nextDbPath([{ id: 1, alias: 'web', user: 'root', host: '127.0.0.1' }]);
+    const cases: Array<{ args: string[]; hint: string }> = [
+      { args: ['list', '--bogus', '--json'], hint: 'Run `sshya list --help`' },
+      { args: ['add', '--json', '--port'], hint: 'Run `sshya add --help`' },
+      { args: ['bogus', '--json'], hint: 'Run `sshya --help`' },
+    ];
+
+    for (const { args, hint } of cases) {
+      const result = runCli(args, dbPath);
+      const payload = JSON.parse(result.stdout) as FullErrorPayload;
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toBe('');
+      expect(payload.ok).toBe(false);
+      expect(payload.errorKind).toBe('usage');
+      expect(payload.hint).toBe(hint);
+    }
+  });
+
+  test('SSHYA_JSON=1 enables the same JSON error without --json in argv', () => {
+    const result = runCli(['list', '--bogus'], nextDbPath(), { SSHYA_JSON: '1' });
+    const payload = JSON.parse(result.stdout) as FullErrorPayload;
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('');
+    expect(payload.ok).toBe(false);
+    expect(payload.errorKind).toBe('usage');
+    expect(payload.hint).toBe('Run `sshya list --help`');
+  });
+
+  test('human mode keeps the usual Commander stderr message', () => {
+    const result = runCli(['list', '--bogus'], nextDbPath());
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain("unknown option '--bogus'");
   });
 });

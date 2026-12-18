@@ -304,6 +304,13 @@ export async function doctorCommand(options: DoctorOptions = {}): Promise<void> 
   if (json) {
     printJson({
       ok: !hasFail,
+      ...(hasFail
+        ? {
+            error: 'One or more doctor checks failed.',
+            errorKind: 'check_failed',
+            hint: 'Inspect checks[].hint for the failing check.',
+          }
+        : {}),
       version: pkg.version,
       platform: `${process.platform}/${process.arch}`,
       db: { path: getDbPath(), connections: db.connections.length },

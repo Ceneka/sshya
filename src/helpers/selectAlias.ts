@@ -1,7 +1,7 @@
 import chalk from "../lib/color";
 import { fuzzySearch } from "../lib/fuzzy";
 import { getConnectionByAlias, getConnections, type Connection } from "../database";
-import { jsonEnabled } from "../output";
+import { commandErrorPayload, jsonEnabled, printJson } from "../output";
 import { linkConfigured } from "../link/configured";
 import { isPromptCancellation, cancelPrompt } from "./promptCancel";
 
@@ -164,7 +164,9 @@ export const resolveAliasForCommand = async (
             ok: false,
             suggestions: await findAliasSuggestions(term),
             // Cheap file/env check: no network. The caller decides how to show it.
-            ...(linkConfigured() ? { hint: SYNC_HINT } : {}),
+            ...(linkConfigured()
+                ? { hint: SYNC_HINT }
+                : { hint: 'Run `sshya list` to see aliases' }),
         };
     }
 
@@ -180,8 +182,14 @@ export const resolveAliasForCommand = async (
  */
 export async function selectAlias(message: string = "Select a connection"): Promise<string> {
     if (!process.stdin.isTTY) {
-        console.error(chalk.red('No alias provided and stdin is not a TTY.'));
-        console.error(chalk.grey('Pass an alias, or run this command in an interactive terminal.'));
+        const text = 'No alias provided and stdin is not a TTY.';
+        const hint = 'Pass an alias, or run this command in an interactive terminal.';
+        if (jsonEnabled()) {
+            printJson(commandErrorPayload(text, 'invalid_input', { hint }));
+        } else {
+            console.error(chalk.red(text));
+            console.error(chalk.grey(hint));
+        }
         process.exit(1);
     }
 

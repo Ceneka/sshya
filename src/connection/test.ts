@@ -4,7 +4,7 @@ import type { SshErrorKind } from '../helpers/errors';
 import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
 import type { HostKeyChecking } from '../helpers/ssh';
 import { clampTimeoutMs } from '../helpers/timer';
-import { jsonEnabled, printJson } from '../output';
+import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 import { executeSshCommand } from './run';
 
 export interface TestOptions {
@@ -78,7 +78,9 @@ export async function testConnectionPrompt(alias?: string, options: TestOptions 
   if (!alias) {
     if (!process.stdin.isTTY) {
       if (json) {
-        printJson({ ok: false, error: 'Alias is required when stdin is not a TTY.' });
+        printJson(commandErrorPayload('Alias is required when stdin is not a TTY.', 'invalid_input', {
+          hint: 'Pass an alias, or run this command in an interactive terminal.',
+        }));
       } else {
         console.error(chalk.red('Alias is required when stdin is not a TTY.'));
       }
@@ -91,16 +93,17 @@ export async function testConnectionPrompt(alias?: string, options: TestOptions 
 
   if (!lookup.ok) {
     if (json) {
-      printJson({
-        alias,
-        ok: false,
-        error: `Alias not found: ${alias}`,
+      printJson(commandErrorPayload(`Alias not found: ${alias}`, 'alias_not_found', {
         suggestions: lookup.suggestions,
-      });
+        hint: lookup.hint,
+      }));
     } else {
       console.error(chalk.red(`Alias not found: ${alias}`));
       if (lookup.suggestions.length > 0) {
         console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+      }
+      if (lookup.hint) {
+        console.error(chalk.grey(`Hint: ${lookup.hint}`));
       }
     }
     process.exitCode = 1;

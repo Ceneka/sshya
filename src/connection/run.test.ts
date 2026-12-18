@@ -524,8 +524,12 @@ describe('run CLI for agents', () => {
     );
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('head, tail, or headtail');
-    expect(result.stdout).toBe('');
+    expect(result.stderr).toBe('');
+    const payload = JSON.parse(result.stdout) as { ok: boolean; error: string; errorKind?: string; hint?: string };
+    expect(payload.ok).toBe(false);
+    expect(payload.errorKind).toBe('usage');
+    expect(payload.error).toContain('head, tail, or headtail');
+    expect(payload.hint).toContain('--help');
   });
 
   test('forwards piped stdin to the remote command', () => {
@@ -603,8 +607,21 @@ describe('run CLI for agents', () => {
     );
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('--timeout');
-    expect(result.stdout).toBe('');
+    expect(result.stderr).toBe('');
+    const payload = JSON.parse(result.stdout) as { ok: boolean; error: string; errorKind?: string; hint?: string };
+    expect(payload.ok).toBe(false);
+    expect(payload.errorKind).toBe('usage');
+    expect(payload.error).toContain('--timeout');
+    expect(payload.hint).toContain('--help');
+
+    const human = runCli(
+      ['run', 'prod-api', '--no-reuse', '--timeout', 'soon', '--', 'uptime'],
+      undefined,
+      { SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() },
+    );
+    expect(human.status).toBe(1);
+    expect(human.stdout).toBe('');
+    expect(human.stderr).toContain('--timeout');
   });
 
   test('exits 124 promptly when a surviving holder keeps the client pipes open', () => {
@@ -627,9 +644,17 @@ describe('run CLI for agents', () => {
 
     expect(result.status).toBe(124);
     expect(Date.now() - startedAt).toBeLessThan(2000);
-    const payload = JSON.parse(result.stdout) as { timedOut: boolean; errorKind?: string };
+    const payload = JSON.parse(result.stdout) as {
+      timedOut: boolean;
+      errorKind?: string;
+      remoteMayStillRun?: boolean;
+      hint?: string;
+    };
     expect(payload.timedOut).toBe(true);
     expect(payload.errorKind).toBe('timeout');
+    expect(payload.remoteMayStillRun).toBe(true);
+    expect(payload.hint).toContain('stopped waiting locally');
+    expect(payload.hint).toContain('may still be running');
   });
 
   test('--secret-file strips one newline, exports $NAME, and redacts JSON output', () => {
@@ -794,31 +819,6 @@ describe('run CLI for agents', () => {
     expect(result.stdout).toContain('[REDACTED:NAME]');
     expect(result.stdout).toContain('single quotes');
     expect(result.stdout).toContain('--secret-file TOKEN=/path/to/token');
-  });
-});
-
-describe('signal forwarding', () => {
-  test('relays SIGINT from the CLI to the detached ssh client', async () => {
-    const pidFile = path.join(tempDir, 'signal-ssh.pid');
-    const marker = path.join(tempDir, 'signal-marker');
-    fs.rmSync(marker, { force: true });
-
-    const ssh = writeScript(
-      'signal.sh',
-      [
-        `trap 'echo INT >> "${marker}"; exit 130' INT`,
-        `trap 'echo TERM >> "${marker}"; exit 143' TERM`,
-        `echo $$ > "${pidFile}"`,
-        'sleep 30',
-      ].join('\n'),
-    );
-
-    const cli = spawn(
-      process.execPath,
-      [path.resolve(repoRoot, 'index.ts'), 'run', 'prod-api', '--no-reuse', '--', 'sleep 30'],
-      {
-        cwd: repoRoot,
-        env: cliEnv({ SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() }),
     expect(result.stdout).toContain('run|exec [options] <alias> [command...]');
     expect(result.stdout).toContain('sshya run web -- uptime');
     expect(result.stdout).toContain('sshya run web ls -la');
@@ -916,6 +916,31 @@ describe('run CLI argv parsing', () => {
     expect(payload.command).toBe('echo hi');
     expect(payload.remoteCommand).toBe('echo hi');
     expect(fs.readFileSync(out, 'utf8')).toBe('echo hi');
+  });
+});
+
+describe('signal forwarding', () => {
+  test('relays SIGINT from the CLI to the detached ssh client', async () => {
+    const pidFile = path.join(tempDir, 'signal-ssh.pid');
+    const marker = path.join(tempDir, 'signal-marker');
+    fs.rmSync(marker, { force: true });
+
+    const ssh = writeScript(
+      'signal.sh',
+      [
+        `trap 'echo INT >> "${marker}"; exit 130' INT`,
+        `trap 'echo TERM >> "${marker}"; exit 143' TERM`,
+        `echo $$ > "${pidFile}"`,
+        'sleep 30',
+      ].join('\n'),
+    );
+
+    const cli = spawn(
+      process.execPath,
+      [path.resolve(repoRoot, 'index.ts'), 'run', 'prod-api', '--no-reuse', '--', 'sleep 30'],
+      {
+        cwd: repoRoot,
+        env: cliEnv({ SSHYA_SSH_BIN: ssh, SSHYA_DB: writeCliDb() }),
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       },

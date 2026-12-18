@@ -82,7 +82,8 @@ describe('classifySshError', () => {
       timeoutMs: 2000,
     });
     expect(result?.kind).toBe('timeout');
-    expect(result?.hint).toContain('aborted by sshya');
+    expect(result?.hint).toContain('stopped waiting locally');
+    expect(result?.hint).toContain('may still be running');
   });
 
   test('explains an empty stderr failure', () => {

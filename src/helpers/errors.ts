@@ -229,7 +229,7 @@ export const classifySshError = (
     const seconds = options.timeoutMs ? Math.round(options.timeoutMs / 1000) : undefined;
     return {
       kind: 'timeout',
-      hint: `The command was aborted by sshya${seconds ? ` after ${seconds}s` : ''}. Raise \`timeoutMs\` (MCP) or \`--timeout\` (CLI), or run a narrower command (for example, add \`| tail -n 50\`).`,
+      hint: `sshya stopped waiting locally${seconds ? ` after ${seconds}s` : ''}; the remote command may still be running. Raise \`timeoutMs\` (MCP) or \`--timeout\` (CLI), or run a narrower command (for example, add \`| tail -n 50\`).`,
       retryable: true,
     };
   }

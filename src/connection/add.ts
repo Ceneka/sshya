@@ -1,9 +1,8 @@
 import chalk from '../lib/color';
 import { getConnectionByAlias, upsertConnection, type Connection } from '../database';
 import { cancelPrompt, confirmPostSaveTest, isPromptCancellation } from '../helpers/promptCancel';
-import { errorKindOf, jsonEnabled, printJson } from '../output';
+import { commandErrorPayload, errorKindOf, hintOf, jsonEnabled, printJson } from '../output';
 import { InvalidConnectionInputError, loadConnectionSchema } from '../schema';
-import { isStoreError } from '../storeError';
 import { summarizeTestResult, testConnection, type TestResult } from './test';
 
 export interface AddOptions {
@@ -95,7 +94,9 @@ export async function addConnectionPrompt(
     if (!process.stdin.isTTY) {
       const message = 'Alias and host are required when stdin is not a TTY.';
       if (json) {
-        printJson({ ok: false, error: message });
+        printJson(commandErrorPayload(message, 'invalid_input', {
+          hint: 'Pass <alias> <user@host>, or run this command in an interactive terminal.',
+        }));
       } else {
         console.error(chalk.red(message));
         console.error(chalk.grey('Usage: sshya add <alias> <user@host> [--port 22] [--key ~/.ssh/id_ed25519] [--json]'));
@@ -146,7 +147,13 @@ export async function addConnectionPrompt(
 
       alias = (answers.alias as string)?.trim();
       if (!alias) {
-        console.error(chalk.red('Alias is required.'));
+        if (json) {
+          printJson(commandErrorPayload('Alias is required.', 'invalid_input', {
+            hint: 'Enter a non-empty alias or pass it on the command line.',
+          }));
+        } else {
+          console.error(chalk.red('Alias is required.'));
+        }
         process.exitCode = 1;
         return;
       }
@@ -241,18 +248,14 @@ const saveConnection = async (
     return { connection, created: !existed };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const errorKind = errorKindOf(err);
+    const errorKind = errorKindOf(err) ?? 'unknown';
+    const hint = hintOf(err) ?? (errorKind === 'already_exists' ? 'Use --force to replace it' : undefined);
     if (json) {
-      printJson({
-        ok: false,
-        error: message,
-        ...(errorKind ? { errorKind } : {}),
-        ...(isStoreError(err) && err.hint ? { hint: err.hint } : {}),
-      });
+      printJson(commandErrorPayload(message, errorKind, { hint }));
     } else {
       console.error(chalk.red(message));
-      if (isStoreError(err) && err.hint) {
-        console.error(chalk.grey(err.hint));
+      if (hint) {
+        console.error(chalk.grey(`Hint: ${hint}`));
       }
     }
     process.exitCode = 1;

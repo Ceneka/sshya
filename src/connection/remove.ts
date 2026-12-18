@@ -1,7 +1,7 @@
 import chalk from '../lib/color';
-import { getConnectionByAlias, LinkedConnectionError, removeConnection } from '../database';
-import { selectAlias } from '../helpers/selectAlias';
-import { jsonEnabled, printJson } from '../output';
+import { LinkedConnectionError, removeConnection } from '../database';
+import { resolveAliasForCommand, selectAlias } from '../helpers/selectAlias';
+import { commandErrorPayload, hintOf, jsonEnabled, printJson } from '../output';
 
 export interface RemoveOptions {
   json?: boolean;
@@ -14,7 +14,9 @@ export async function removeConnectionPrompt(alias?: string, options: RemoveOpti
     if (!process.stdin.isTTY) {
       const message = 'Alias is required when stdin is not a TTY.';
       if (json) {
-        printJson({ ok: false, error: message });
+        printJson(commandErrorPayload(message, 'invalid_input', {
+          hint: 'Pass an alias, or run this command in an interactive terminal.',
+        }));
       } else {
         console.error(chalk.red(message));
         console.error(chalk.grey('Usage: sshya remove <alias> [--json]'));
@@ -24,16 +26,26 @@ export async function removeConnectionPrompt(alias?: string, options: RemoveOpti
     alias = await selectAlias('Select a connection to remove');
   }
 
-  const existing = getConnectionByAlias(alias);
-  if (!existing) {
+  const lookup = await resolveAliasForCommand(alias, { json, interactive: false });
+  if (!lookup.ok) {
     if (json) {
-      printJson({ ok: false, error: `Alias not found: ${alias}` });
+      printJson(commandErrorPayload(`Alias not found: ${alias}`, 'alias_not_found', {
+        suggestions: lookup.suggestions,
+        hint: lookup.hint,
+      }));
     } else {
       console.error(chalk.red(`Alias not found: ${alias}`));
+      if (lookup.suggestions.length > 0) {
+        console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+      }
+      if (lookup.hint) {
+        console.error(chalk.grey(`Hint: ${lookup.hint}`));
+      }
     }
     process.exitCode = 1;
     return;
   }
+  const existing = lookup.connection;
 
   try {
     removeConnection(alias);
@@ -41,10 +53,14 @@ export async function removeConnectionPrompt(alias?: string, options: RemoveOpti
     if (!(err instanceof LinkedConnectionError)) {
       throw err;
     }
+    const payload = commandErrorPayload(err.message, err.errorKind, { hint: hintOf(err) });
     if (json) {
-      printJson({ ok: false, errorKind: err.errorKind, error: err.message });
+      printJson(payload);
     } else {
       console.error(chalk.red(err.message));
+      if (hintOf(err)) {
+        console.error(chalk.grey(`Hint: ${hintOf(err)}`));
+      }
     }
     process.exitCode = 1;
     return;

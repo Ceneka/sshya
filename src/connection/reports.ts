@@ -51,7 +51,9 @@ export const reportsCommand = async (
     if (id) {
       const report = findReport(id);
       if (!report) {
-        failCommand(`No report with id "${id}". List them with "sshya reports".`, 'not_found', json);
+        failCommand(`No report with id "${id}". List them with "sshya reports".`, 'not_found', json, {
+          hint: 'Run `sshya reports list` to see report ids.',
+        });
         return;
       }
       removed = clearReports([report.id]);
@@ -68,11 +70,15 @@ export const reportsCommand = async (
 
   if (verb === 'show' || verb === 'open') {
     if (!id) {
-      failCommand(`Usage: sshya reports ${verb} <id>`, 'invalid_input', json);
+      failCommand(`Usage: sshya reports ${verb} <id>`, 'invalid_input', json, {
+        hint: 'Pass a report id from `sshya reports list`.',
+      });
     }
     const report = findReport(id!);
     if (!report) {
-      failCommand(`No report with id "${id}". List them with "sshya reports".`, 'not_found', json);
+      failCommand(`No report with id "${id}". List them with "sshya reports".`, 'not_found', json, {
+        hint: 'Run `sshya reports list` to see report ids.',
+      });
     }
     if (verb === 'show') {
       if (json) {
@@ -100,6 +106,7 @@ export const reportsCommand = async (
     `Unknown action "${action}". Use list, show <id>, open <id> [--open], export, or clear [id].`,
     'invalid_input',
     json,
+    { hint: 'Usage: sshya reports [list|show|open|export|clear] [id]' },
   );
 };
 

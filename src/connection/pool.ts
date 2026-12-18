@@ -297,7 +297,9 @@ export async function poolCommand(
 
     if (aliases.length === 0) {
       if (!options.all) {
-        failCommand('Specify an alias, or pass --all.', 'invalid_input', json);
+        failCommand('Specify an alias, or pass --all.', 'invalid_input', json, {
+          hint: 'Usage: sshya pool close <alias> | --all',
+        });
       }
 
       if (json) {
@@ -312,7 +314,18 @@ export async function poolCommand(
     const ok = results.every(result => result.closed || !result.message.startsWith('Alias not found'));
 
     if (json) {
-      printJson({ ok, results });
+      const missing = results.find(result => !result.closed && result.message.startsWith('Alias not found'));
+      printJson({
+        ok,
+        results,
+        ...(missing
+          ? {
+              error: missing.message,
+              errorKind: 'alias_not_found',
+              hint: 'Run `sshya list` to see aliases.',
+            }
+          : {}),
+      });
     } else {
       for (const result of results) {
         const label = result.closed ? chalk.green('closed') : chalk.grey('not pooled');
@@ -325,7 +338,12 @@ export async function poolCommand(
   }
 
   if (json) {
-    printJson({ ok: false, error: `Unknown pool action: ${action}`, errorKind: 'invalid_input' });
+    printJson({
+      ok: false,
+      error: `Unknown pool action: ${action}`,
+      errorKind: 'invalid_input',
+      hint: 'Usage: sshya pool [list|close] [alias] [--all]',
+    });
   } else {
     console.error(chalk.red(`Unknown pool action: ${action}`));
     console.error(chalk.grey('Usage: sshya pool [list|close] [alias] [--all]'));

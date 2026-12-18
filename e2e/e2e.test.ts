@@ -575,7 +575,9 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
         expect(payload.timedOut).toBe(true);
         expect(payload.timeoutMs).toBe(2_000);
         expect(payload.errorKind).toBe('timeout');
-        expect(payload.hint).toContain('aborted by sshya');
+        expect(payload.hint).toContain('stopped waiting locally');
+        expect(payload.hint).toContain('may still be running');
+        expect((payload as RunPayload & { remoteMayStillRun?: boolean }).remoteMayStillRun).toBe(true);
         expect(payload.durationMs).toBeLessThan(6_000);
 
         const leftovers = processesWithMarker(marker)

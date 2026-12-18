@@ -16,7 +16,7 @@ import {
   type SecretValue,
 } from '../helpers/secrets';
 import { clampTimeoutMs } from '../helpers/timer';
-import { jsonEnabled, printJson } from '../output';
+import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 
 export type OutputMode = 'inherit' | 'capture';
 
@@ -96,6 +96,8 @@ export interface RunResult {
   /** Capture mode that produced a truncation marker; absent when nothing was cut. */
   truncation?: CaptureMode;
   timedOut: boolean;
+  /** True on timeout: only local waiting stopped; the remote command may still run. */
+  remoteMayStillRun?: boolean;
   durationMs: number;
   /** Effective timeout in milliseconds; null when no timeout was set. */
   timeoutMs: number | null;
@@ -399,6 +401,7 @@ export const executeSshCommand = async (
         stderrTruncated,
         ...(stdoutTruncated || stderrTruncated ? { truncation: outputMode } : {}),
         timedOut,
+        ...(timedOut ? { remoteMayStillRun: true } : {}),
         durationMs: Date.now() - startedAt,
         timeoutMs: timeoutMs ?? null,
         reused,
@@ -438,11 +441,14 @@ export async function runConnectionPrompt(
 
   if (!alias) {
     if (!process.stdin.isTTY) {
+      const message = 'Alias is required when stdin is not a TTY.';
       if (json) {
-        printJson({ ok: false, error: 'Alias is required when stdin is not a TTY.' });
+        printJson(commandErrorPayload(message, 'invalid_input', {
+          hint: 'Pass an alias: sshya run <alias> -- <command...>',
+        }));
       } else {
-        console.error(chalk.red('Alias is required when stdin is not a TTY.'));
-        console.error(chalk.grey('Usage: sshya run <alias> -- <command...>'));
+        console.error(chalk.red(message));
+        console.error(chalk.grey('Usage: sshya run <alias> [options] -- <command...>'));
       }
       process.exitCode = 1;
       return;
@@ -454,15 +460,17 @@ export async function runConnectionPrompt(
 
   if (!lookup.ok) {
     if (json) {
-      printJson({
-        ok: false,
-        error: `Alias not found: ${alias}`,
+      printJson(commandErrorPayload(`Alias not found: ${alias}`, 'alias_not_found', {
         suggestions: lookup.suggestions,
-      });
+        hint: lookup.hint,
+      }));
     } else {
       console.error(chalk.red(`Alias not found: ${alias}`));
       if (lookup.suggestions.length > 0) {
         console.error(chalk.grey(`Did you mean: ${lookup.suggestions.join(', ')}?`));
+      }
+      if (lookup.hint) {
+        console.error(chalk.grey(`Hint: ${lookup.hint}`));
       }
     }
     process.exitCode = 1;
@@ -474,10 +482,12 @@ export async function runConnectionPrompt(
   const command = commandParts.join(' ').trim();
   if (!command) {
     if (json) {
-      printJson({ ok: false, error: 'No command provided.' });
+      printJson(commandErrorPayload('No command provided.', 'invalid_input', {
+        hint: 'Pass a remote command: sshya run <alias> -- <command...>',
+      }));
     } else {
       console.error(chalk.red('No command provided.'));
-      console.error(chalk.grey('Usage: sshya run <alias> -- <command...>'));
+      console.error(chalk.grey('Usage: sshya run <alias> [options] -- <command...>'));
     }
     process.exitCode = 1;
     return;
@@ -495,12 +505,7 @@ export async function runConnectionPrompt(
       throw error;
     }
     if (json) {
-      printJson({
-        ok: false,
-        error: error.message,
-        errorKind: error.errorKind,
-        ...(error.hint ? { hint: error.hint } : {}),
-      });
+      printJson(commandErrorPayload(error.message, error.errorKind, { hint: error.hint }));
     } else {
       console.error(chalk.red(error.message));
       if (error.hint) {

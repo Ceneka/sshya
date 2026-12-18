@@ -1,7 +1,7 @@
 import chalk from '../lib/color';
 import fs from 'fs';
 import { isPromptCancellation, cancelPrompt } from '../helpers/promptCancel';
-import { errorMessage, jsonEnabled, printJson } from '../output';
+import { errorMessage, failCommand, jsonEnabled, printJson } from '../output';
 import { loadConnectionSchema, type ConnectionInput } from '../schema';
 import { applyImport, type ImportOutcome } from './importStore';
 import type { ImportStrategy } from './importStore';
@@ -26,6 +26,7 @@ interface ImportSummary {
     skipped: number;
     invalid: number;
     errors: string[];
+    error?: string;
     errorKind?: string;
     hint?: string;
 }
@@ -36,22 +37,16 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
     const validStrategies: ImportStrategy[] = ['ask', 'skip', 'overwrite', 'error'];
     if (options.strategy !== undefined && !validStrategies.includes(options.strategy)) {
         const message = `Invalid strategy "${options.strategy}". Use ask, skip, overwrite, or error.`;
-        if (json) {
-            printJson({ ok: false, error: message });
-        } else {
-            console.error(chalk.red(message));
-        }
-        process.exit(1);
+        failCommand(message, 'invalid_input', json, { hint: 'Use ask, skip, overwrite, or error.' });
+        return;
     }
 
     if (file === '-' && process.stdin.isTTY) {
         const message = 'Refusing to read from an interactive terminal. Pipe JSON into stdin or pass a file path.';
-        if (json) {
-            printJson({ ok: false, error: message });
-        } else {
-            console.error(chalk.red(message));
-        }
-        process.exit(1);
+        failCommand(message, 'invalid_input', json, {
+            hint: 'Pipe JSON into stdin, e.g. cat connections.json | sshya import - --strategy overwrite.',
+        });
+        return;
     }
 
     let input: string | undefined;
@@ -63,22 +58,14 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
             input = undefined;
         } else {
             const message = `Could not read ${file}: ${errorMessage(err)}`;
-            if (json) {
-                printJson({ ok: false, error: message, errorKind: 'io_error' });
-            } else {
-                console.error(chalk.red(message));
-            }
-            process.exit(1);
+            failCommand(message, 'io_error', json, { hint: 'Check the file path and permissions.' });
+            return;
         }
     }
     if (input === undefined) {
         const message = `File not found: ${file}`;
-        if (json) {
-            printJson({ ok: false, error: message, errorKind: 'io_error' });
-        } else {
-            console.error(chalk.red(message));
-        }
-        process.exit(1);
+        failCommand(message, 'io_error', json, { hint: 'Check the file path, or use - to read JSON from stdin.' });
+        return;
     }
 
     let connectionsToImport: unknown;
@@ -86,22 +73,16 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
         connectionsToImport = JSON.parse(input);
     } catch (err) {
         const message = `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`;
-        if (json) {
-            printJson({ ok: false, error: message });
-        } else {
-            console.error(chalk.red(message));
-        }
-        process.exit(1);
+        failCommand(message, 'invalid_input', json, { hint: 'Fix the JSON syntax and retry.' });
+        return;
     }
 
     if (!Array.isArray(connectionsToImport)) {
         const message = 'Invalid file format. Expected a JSON array of connections.';
-        if (json) {
-            printJson({ ok: false, error: message });
-        } else {
-            console.error(chalk.red(message));
-        }
-        process.exit(1);
+        failCommand(message, 'invalid_input', json, {
+            hint: 'Pass a JSON array of connection objects, e.g. [{"alias":"web","user":"root","host":"example.com"}].',
+        });
+        return;
     }
 
     const requestedStrategy: ImportStrategy = options.strategy ?? 'ask';
@@ -134,6 +115,11 @@ export const importConnectionsPrompt = async (file: string, options: ImportOptio
 
     const printSummary = (): void => {
         summary.ok = summary.invalid === 0 && summary.ok;
+        if (!summary.ok) {
+            summary.error ??= summary.errors[0] ?? 'Import failed.';
+            summary.errorKind ??= 'invalid_input';
+            summary.hint ??= 'Fix the invalid entries and retry, or use --strategy skip/overwrite.';
+        }
         if (json) {
             printJson(summary);
         } else {
