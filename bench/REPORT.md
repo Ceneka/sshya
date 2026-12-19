@@ -812,6 +812,146 @@ bun install
 ./run-all.sh
 ```
 
-Outputs: `bench/results/{fixed-cost,call-cost,latency,ergonomics,stdin-epipe}.json`.
+Outputs: `bench/results/{fixed-cost,call-cost,latency,ergonomics,stdin-epipe,hot-path,parallel}.json`.
 The file-tool scenarios need a POSIX `sh`, `sed`, `awk`, `grep`, `stat`, and
 `cksum` on the bench host; they run against files under the bench temp dir.
+
+---
+
+## 10. Parallel tool calls and truncation recovery
+
+Measured on 2026-12-18 with Bun 1.4.4, the built CLI under Node, the same
+`gpt-tokenizer` 3.4.0 (`o200k_base`) tokenizer, and a real throwaway local sshd
+(the e2e fixture, 127.0.0.1, temporary keys/HOME/store/control dir). MCP calls
+use `createMcpServer()` over `InMemoryTransport` + SDK `Client`; CLI calls spawn
+`dist/index.js`. Raw numbers are in `results/parallel.json`. On this tree
+`read_output` is not in `tools/list` and a truncated `run_command` result has no
+`outputId`; the script detects both so the same run measures later branches.
+
+### 10.1 Warm MCP `run_command`: serial vs parallel
+
+N calls to one alias, `echo N; sleep 0.2` each, median of 5 reps; the
+ControlMaster is warm before the run.
+
+| N | Serial ms | Parallel ms | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | 243.47 | 242.46 | 1.00× |
+| 4 | 987.26 | 293.09 | 3.37× |
+| 8 | 1,953.96 | 329.84 | 5.92× |
+| 16 | 3,925.46 | 408.16 | 9.62× |
+
+The MCP server executes concurrent tool calls concurrently: `Promise.all` over
+16 calls takes ~0.4 s instead of ~3.9 s. The speedup is sublinear because the
+200 ms sleep sets a floor plus multiplexing/context switching (the 16-call
+median is ~2× the 1-call latency, not 1×). No `store_locked` failures or
+serialized queueing showed up in the warm path.
+
+### 10.2 Mixed eight-tool read-only burst
+
+Eight different read-only tools in one batch: `list_connections`,
+`get_connection`, `test_connection`, `run_command` (200 ms sleep),
+`read_remote_file`, `grep_remote`, `stat_remote`, `list_remote_dir`.
+
+| Mode | Median ms | Response tokens |
+| --- | ---: | ---: |
+| Serial | 535.90 | 2,695 |
+| Parallel | 272.05 | 2,695 |
+
+Parallelism is 1.97× and output tokens are unchanged (same reply per tool).
+The burst is bounded by the one 200 ms command; the other seven calls overlap
+with it instead of adding their own round trips.
+
+### 10.3 Cold parallel burst, same host (before warm gate)
+
+Close the ControlMaster first (`sshya pool close --all`), then issue 6 parallel
+`run_command` calls (`echo cold-N; sleep 0.3`), median of 3 reps. Auth count is
+`Accepted publickey` lines added to the sshd log; "disabling" counts results
+whose stderr contains `disabling multiplexing`.
+
+| Surface | Wall ms | sshd auths | "disabling multiplexing" |
+| --- | ---: | ---: | ---: |
+| MCP | 554.78 | 6 | 5 |
+| CLI (`sshya run --json`) | 868.59 | 6 | 5 |
+
+Without a warm gate, every cold caller races for the missing socket: all 6
+authenticate, and 5 of 6 print
+`ControlSocket ... already exists, disabling multiplexing` on stderr and proceed
+on their own connection. CLI wall time includes six concurrent Node startups
+but the same 6 authentications.
+
+**After warm gate** (`src/helpers/warm.ts`, same machine, same day). Because
+this sshd is local, wall time is noisy run to run, so both trees were measured
+back to back twice:
+
+| Surface | Wall ms before (2 runs) | Wall ms after (3 runs) | sshd auths before → after | "disabling" before → after |
+| --- | ---: | ---: | ---: | ---: |
+| MCP | 673 / 796 | 608 / 688 / 726 | 6 → **1** | 5 → **0** |
+| CLI | 792 / 955 | 728 / 806 / 807 | 5–6 → **1** | 4–5 → **0** |
+
+The first caller authenticates; the others wait (polling every 20 ms) until its
+ControlSocket appears and then join it as multiplexed clients. Wall time is the
+same or lower, stderr is clean, and the server pays one key exchange and one
+authentication per host instead of N. Against a real remote host the
+difference grows with handshake cost (RTT × KEX round trips, plus MFA/agent
+prompts that would otherwise fire N times).
+
+### 10.4 Many hosts: `run_on_many` vs parallel `run_command`
+
+K = 8 aliases all pointing at the same sshd (`127.0.0.1:<port>`), each with its
+own key-path copy so each has a distinct ControlMaster; all masters are warm.
+Command `echo ok; sleep 0.2`, median of 5 reps.
+
+| Mode | Median ms | Total response tokens |
+| --- | ---: | ---: |
+| `run_on_many` (K = 8) | 354.05 | 216 |
+| 8 × parallel `run_command` | 349.81 | 200 |
+
+Wall time is the same (both are bounded by the 200 ms command; `run_on_many`
+defaults to concurrency 8). Surprisingly, for tiny per-host replies
+`run_on_many` is **not** cheaper in *response* tokens on this tree: the single
+JSON reply carries a `summary` plus an 8-element `results` array, 216 tokens vs
+200 tokens for eight separate compact replies (ratio 0.93×). The saving of
+`run_on_many` here is one tool call and one echoed command/arguments instead of
+eight, not output-token reduction; total response tokens exclude the repeated
+input arguments (which favors `run_on_many` only if the command is long).
+
+### 10.5 Truncation recovery: finding one line in a ~1 MiB log
+
+`big.log`: 1,000,190 bytes, 6,682 lines, one line containing
+`ERROR needle-7f3a code=42` at line 3,342 (50% mark). Default MCP
+`run_command` returns 8 KiB head+tail:
+
+- 8,599 chars / **3,369 tokens**, `stdoutTruncated: true`,
+  `truncation: "headtail"`, no `outputId`;
+- `needle-7f3a` is **not** in the response (verified).
+
+| Strategy | Calls | Recovery tok | Total tok | Wall ms | Found |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Raise `maxOutputBytes` to 1 MiB | 2 | 405,652 | 409,021 | 135.44 | yes |
+| Shell rerun: `grep -n 'needle-7f3a' big.log` | 2 | 114 | 3,483 | 30.94 | yes |
+| `read_output {id, grep: 'needle'}` (merged) | 2 | 137 | 3,584 | 85.92 | yes |
+
+On main, recovering the middle of a big output means either paying **405,652
+tokens** for the full 1 MiB reply (≈120× the truncated reply, ~409k total) or
+re-running a shell `grep` command whose pattern/path the agent must construct
+itself (114 tokens, ~3.5k total). The shell grep is cheap when the needle is
+known, but it is a second remote command and requires shell/quoting knowledge;
+without a known needle the agent has to guess a pattern and risks either missing
+matches or paying for many lines.
+
+**After `read_output`:** the truncated first reply now carries an `outputId`
+and its marker names it. `read_output {id, grep: 'needle'}` returns the
+matching line with its line number from the locally saved full output for
+**137 tokens**. The agent does not need to know the file path or re-run the
+command (which may have side effects, take minutes, or print different output
+the second time), and it can page with `offset`/`tail` when it does not know
+what to grep for. That is about 3,000× cheaper than raising the cap and costs
+almost the same as a hand-written remote `grep`, without a second remote command.
+
+Reproduce this section with:
+
+```bash
+cd bench
+bun install
+./run-all.sh      # or: bun run 07-parallel.ts (builds dist/ when missing)
+```

@@ -8,7 +8,6 @@ import {
   initDB,
   LinkedConnectionError,
   ReadonlyConnectionError,
-  recordConnectionUsage,
   recordConnectionsUsageAsync,
   removeConnection,
   updateConnection,
@@ -43,6 +42,7 @@ const autoSync = (): Promise<unknown> => {
 };
 import { CallLog, FEEDBACK_NOTE, instrumentToolCalls, registerReportTool } from './feedback';
 import { registerFileTools, buildAtomicWriteCommand, parseAtomicWriteError } from './fileTools';
+import { registerOutputTools } from './outputTools';
 import { aliasNotFound, aliasSuggestions } from './aliasErrors';
 import { resolveMcpPolicy, type McpPolicy, type McpPolicyOptions } from './policy';
 
@@ -175,6 +175,7 @@ type RunLike = {
   stdoutTruncated?: boolean;
   stderrTruncated?: boolean;
   timedOut?: boolean;
+  remoteMayStillRun?: boolean;
   durationMs?: number;
   timeoutMs?: number | null;
   signal?: NodeJS.Signals | null;
@@ -182,10 +183,15 @@ type RunLike = {
   truncation?: string;
   secretsRedacted?: boolean;
   matchMayHaveMissed?: boolean;
+  outputId?: string;
+  spillTruncated?: boolean;
 };
 
 /** A timeout only stops waiting locally; the remote command is not aborted. */
-const timeoutHint = (hint: string | undefined): string => {
+const timeoutHint = (hint: string | undefined, remoteMayStillRun = true): string => {
+  if (!remoteMayStillRun) {
+    return hint ?? '';
+  }
   const caveat = 'sshya stopped waiting locally; the remote command may still be running.';
   return hint && /may still be running/i.test(hint) ? hint : (hint ? `${caveat} ${hint}` : caveat);
 };
@@ -202,7 +208,9 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
   if (result.error !== undefined) out.error = result.error;
   if (result.errorKind !== undefined) out.errorKind = result.errorKind;
   if (result.hint !== undefined) {
-    out.hint = result.timedOut === true ? timeoutHint(result.hint) : result.hint;
+    out.hint = result.timedOut === true
+      ? timeoutHint(result.hint, result.remoteMayStillRun !== false)
+      : result.hint;
   }
   if (result.suggestions !== undefined && result.suggestions.length > 0) out.suggestions = result.suggestions;
 
@@ -211,7 +219,7 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
 
   if (result.timedOut === true) {
     out.timedOut = true;
-    out.remoteMayStillRun = true;
+    if (result.remoteMayStillRun !== false) out.remoteMayStillRun = true;
     if (result.timeoutMs !== undefined && result.timeoutMs !== null) out.timeoutMs = result.timeoutMs;
   }
   if (result.signal !== undefined && result.signal !== null) out.signal = result.signal;
@@ -233,6 +241,8 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
   }
 
   if (result.truncation !== undefined) out.truncation = result.truncation;
+  if (result.outputId !== undefined) out.outputId = result.outputId;
+  if (result.spillTruncated === true) out.spillTruncated = true;
   if (result.reused === true) out.reused = true;
   if (result.secretsRedacted === true) out.secretsRedacted = true;
   if (result.matchMayHaveMissed === true) out.matchMayHaveMissed = true;
@@ -244,7 +254,10 @@ const compactRun = (result: RunResult, verbose: boolean): Record<string, unknown
     ? {
       ...result,
       ...(result.timedOut
-        ? { hint: timeoutHint(result.hint), remoteMayStillRun: true }
+        ? {
+          hint: timeoutHint(result.hint, result.remoteMayStillRun !== false),
+          ...(result.remoteMayStillRun !== false ? { remoteMayStillRun: true } : {}),
+        }
         : {}),
     }
     : compactRunResult(result);
@@ -585,7 +598,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         return secretLoad.result;
       }
 
-      recordConnectionUsage(alias);
+      await recordConnectionsUsageAsync([alias]);
       const stdoutMaxBytes = Math.max(1, Math.min(
         Math.floor(maxOutputBytes ?? MCP_DEFAULT_STDOUT_BYTES),
         MCP_MAX_RUN_OUTPUT_BYTES,
@@ -598,6 +611,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         maxOutputBytes: stdoutMaxBytes,
         stderrMaxOutputBytes: Math.min(stdoutMaxBytes, MCP_DEFAULT_STDERR_BYTES),
         outputMode: truncate ?? 'headtail',
+        spill: true,
         reuse: reuse !== false,
         hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
         stdin,
@@ -728,6 +742,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
             maxOutputBytes: stdoutMaxBytes,
             stderrMaxOutputBytes: Math.min(stdoutMaxBytes, MCP_DEFAULT_STDERR_BYTES),
             outputMode,
+            spill: true,
             reuse: reuse !== false,
             hostKeyChecking: resolveMcpHostKeyChecking(acceptNewHostKey),
             stdin,
@@ -875,7 +890,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           }
         }
 
-        recordConnectionUsage(alias);
+        await recordConnectionsUsageAsync([alias]);
         const result = await executeSshCommand(connection, commands.join(' && '), {
           batchMode: true,
           cwd: true,
@@ -906,8 +921,15 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
               : {
                 exitCode: result.exitCode,
                 errorKind: atomicFailure?.errorKind ?? result.errorKind ?? 'unknown',
-                hint: atomicFailure?.hint ?? (result.timedOut ? timeoutHint(result.hint) : result.hint),
-                ...(result.timedOut ? { timedOut: true, remoteMayStillRun: true } : {}),
+                hint: atomicFailure?.hint ?? (result.timedOut
+                  ? timeoutHint(result.hint, result.remoteMayStillRun !== false)
+                  : result.hint),
+                ...(result.timedOut
+                  ? {
+                    timedOut: true,
+                    ...(result.remoteMayStillRun !== false ? { remoteMayStillRun: true } : {}),
+                  }
+                  : {}),
                 stderr: result.stderr || undefined,
               }),
           },
@@ -954,7 +976,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
         return readonlyConnectionDenial(alias, 'copy_file uploads');
       }
 
-      recordConnectionUsage(alias);
+      await recordConnectionsUsageAsync([alias]);
       const result = await executeCopy(connection, source, destination, {
         download: direction === 'download',
         recursive: recursive === true,
@@ -1101,6 +1123,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   }
 
   await registerFileTools(server, policy);
+  await registerOutputTools(server, policy);
 
   server.registerResource(
     'connections',
@@ -1152,16 +1175,18 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Tools',
           policy.readOnly
-            ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
+            ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_output, read_remote_file, list_remote_dir, grep_remote, stat_remote, copy_file (download only), and print_ssh_command.'
             : policy.lockStore
-              ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.'
-              : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
+              ? '- Available: list_connections, get_connection, test_connection, run_command, run_on_many, read_output, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.'
+              : '- Available: list_connections, get_connection, add_connection, update_connection, remove_connection, import_connections, test_connection, run_command, run_on_many, read_output, read_remote_file, list_remote_dir, replace_in_remote_file, grep_remote, stat_remote, write_remote_file, copy_file, and print_ssh_command.',
           '- Store and execution tool arguments are strict: unknown keys fail instead of silently using defaults. run_command and run_on_many no longer accept the deprecated `tail` key; use `truncate: "tail"`.',
           '',
           '## Mental model',
           '- Each `run_command` is an independent, non-interactive shell. There is no live shell between calls: `cd` and exports do not persist.',
           '- Pass `cwd: true` (the default) to start in the stored `remote_path`, or include `cd /path && ...` in the command.',
-          '- Connections are pooled with OpenSSH ControlMaster. The first call pays the handshake; later calls usually attach to a warm session (`reused: true`). Pass `reuse: false` to force a fresh connection.',
+          '- Connections are pooled with OpenSSH ControlMaster. The first call pays the handshake; later calls usually attach to a warm session (`reused: true`). Pass `reuse: false` to force a fresh connection. Concurrent cold calls to the same host wait for one shared master instead of racing.',
+          '- Independent tool calls run concurrently on the server: issue several run_command/read_remote_file/grep_remote calls in one turn; they share one pooled SSH master per host. Use run_on_many when the same command runs on many hosts.',
+          '- For sequential steps on one host, batch them into one run_command (`cmd1; cmd2`) to save a round trip.',
           '- `BatchMode=yes`, `-T`, and a connect timeout are always on. Password prompts fail instead of hanging.',
           '- `tty: true` forces a remote pseudo-terminal (`-tt`) even though MCP has no local terminal; expect CRLF line endings.',
           '',
@@ -1174,7 +1199,8 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '',
           '## Output',
           '- stdout and stderr are capped per stream. Defaults: 8 KiB stdout kept as head+tail (first half + last half) and 4 KiB stderr. Byte/line counters, `*Truncated`, and `truncation` (`head`|`tail`|`headtail`) are reported only when a stream was cut.',
-          '- To see more, narrow the command first: `grep`, `sed -n "200,240p"`, or `| tail -n 100`. `truncate` only chooses which part survives; it does not add `tail -n`. Raise `maxOutputBytes` when the extra output is genuinely needed.',
+          '- When a stream is cut, the full raw bytes are saved locally under an `outputId` (the truncation marker and the result `hint` both name it; the hint lists only the saved streams). Runs with secrets do not spill to disk and carry no `outputId`. Use `read_output` with `id` to page (`offset`/`limit` or `tail`) or `grep` (JavaScript regex) with `context` (0-20 lines around matches; groups separated by `--`) instead of re-running the command. `grep` matches at most the first 64 KiB of a line; one trailing CR is stripped from CRLF lines. `stream` defaults to `stdout` (`stderr` for stderr); defaults are 200 lines and 8 KiB, capped at 2000 lines and 256 KiB (`maxBytes`). Outputs expire after `SSHYA_SPILL_TTL` (default 24h) and unknown ids return `output_not_found`; `read_output` follows the alias allowlist of the saved run.',
+          '- To see more inline, narrow the command first: `grep`, `sed -n "200,240p"`, or `| tail -n 100`. `truncate` only chooses which part survives; it does not add `tail -n`. Raise `maxOutputBytes` when the extra output is genuinely needed.',
           '- `run_command` caps `maxOutputBytes` at 1 MiB. `run_on_many` also shares a 2 MiB aggregate budget: its per-host cap is `min(maxOutputBytes, floor(2 MiB / host count))`.',
           '- MCP defaults to `concurrency: 8` (capped by the host count) and derives `ConnectTimeout` from `timeoutMs`.',
           '',
@@ -1182,13 +1208,13 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- Never put secret values in `command` or `stdin`: both stay in the agent transcript and may appear in remote argv/ps. For `run_command` and `run_on_many`, pass `secretFiles: { NAME: "/local/path" }` (absolute or `~` path) instead; sshya reads the local file, strips one trailing newline, and exports its contents to the remote shell as `$NAME` via a stdin preamble, so the value never appears in argv, ps, or the tool arguments. Inline `stdin` is still forwarded after the secret header.',
           '- Names must match `^[A-Za-z_][A-Za-z0-9_]*$` and must not start with `__sshya`; at most 16 secrets of 64 KiB each (no NUL bytes). `run_on_many` reads the files once and uses them for every host.',
           '- Reference the secret as `$NAME` in `command`; the remote shell expands it (for example `curl -H "Authorization: Bearer $NAME" https://api`).',
-          '- Captured stdout/stderr replace secret values (>= 4 bytes; multiline secrets also replace non-empty lines >= 8 bytes) with `[REDACTED:NAME]` and report `secretsRedacted: true`. `secretFiles` is incompatible with `tty: true` (`errorKind: "invalid_input"`), and read-only mode refuses it (`errorKind: "read_only"`).',
+          '- Captured stdout/stderr replace secret values (>= 4 bytes; multiline secrets also replace non-empty lines >= 8 bytes) with `[REDACTED:NAME]` and report `secretsRedacted: true`. Runs with secrets never create a local spill file (`outputId` is absent). `secretFiles` is incompatible with `tty: true` (`errorKind: "invalid_input"`), and read-only mode refuses it (`errorKind: "read_only"`).',
           '',
           '## Failure handling',
-          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
+          '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, `output_not_found`, `cancelled`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
           '- An unknown alias returns `errorKind: "alias_not_found"` with up to three `suggestions`; fix the alias and retry, never execute against a suggestion automatically.',
           '- Read `hint` before retrying. Common fixes: `acceptNewHostKey: true` for first contact, a corrected `keyPath`, a different port, or `tty: true` when sudo needs a terminal. Prefer passwordless `sudo -n` for agents.',
-          '- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host.',
+          '- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host. If the call times out while waiting for another call\'s pooled SSH login before spawning ssh, the command was not started: `timedOut: true` is returned without `remoteMayStillRun` and the hint says so.',
           '- `test_connection` is a cheap `true` probe. `run_on_many` checks a fleet in one call.',
           '',
           '## Files',

@@ -26,6 +26,25 @@ export interface SshOptionArgsOptions {
   serverAliveInterval?: number;
 }
 
+export const DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS = 10;
+
+/** The rounded ConnectTimeout (seconds) actually passed to ssh/scp, if any. */
+export const sshConnectTimeoutSeconds = (connectTimeout?: number): number | undefined => {
+  if (connectTimeout === undefined || !Number.isFinite(connectTimeout) || connectTimeout <= 0) {
+    return undefined;
+  }
+  return Math.floor(connectTimeout);
+};
+
+/**
+ * Warm-gate wait deadline in milliseconds. Mirrors buildSshOptionArgs: the
+ * rounded seconds when ConnectTimeout is passed, otherwise the 10 s default.
+ */
+export const resolveWarmConnectTimeoutMs = (connectTimeout?: number): number => {
+  const seconds = sshConnectTimeoutSeconds(connectTimeout);
+  return (seconds === undefined ? DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS : seconds) * 1000;
+};
+
 export interface SshArgsOptions extends SshOptionArgsOptions {
   /**
    * Allocate a TTY. Non-interactive callers get `-tt`, which forces OpenSSH to
@@ -89,8 +108,9 @@ export const buildSshOptionArgs = (
     args.push('-o', 'BatchMode=yes');
   }
 
-  if (options.connectTimeout && options.connectTimeout > 0) {
-    args.push('-o', `ConnectTimeout=${Math.floor(options.connectTimeout)}`);
+  const connectTimeout = sshConnectTimeoutSeconds(options.connectTimeout);
+  if (connectTimeout !== undefined) {
+    args.push('-o', `ConnectTimeout=${connectTimeout}`);
   }
 
   const aliveInterval = options.serverAliveInterval ?? 15;
