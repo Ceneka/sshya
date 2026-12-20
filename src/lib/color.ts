@@ -10,7 +10,7 @@ import tty from 'node:tty';
 export type Color = ((...args: unknown[]) => string) &
 	{ level: number } & { readonly [K in keyof typeof CODES]: Color };
 const CODES = {
-	bold: [1, 22], red: [31, 39], green: [32, 39], yellow: [33, 39],
+	bold: [1, 22], dim: [2, 22], red: [31, 39], green: [32, 39], yellow: [33, 39],
 	blue: [34, 39], cyan: [36, 39], grey: [90, 39], gray: [90, 39],
 } as const;
 

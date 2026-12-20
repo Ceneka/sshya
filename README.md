@@ -201,6 +201,28 @@ use secrets never spill to disk. Saved outputs live under
 `SSHYA_SPILL_TTL`, 64 MiB per stream via `SSHYA_SPILL_MAX`) and respect the
 alias allowlist. Set `SSHYA_SPILL=0` to disable spilling.
 
+## Updates
+
+sshya checks npm once a day for a newer release (only
+`https://registry.npmjs.org/-/package/sshya/dist-tags`, with `User-Agent: sshya/<version>`;
+the result is cached in `update-check.json` next to the store). The CLI prints at
+most one dim line on stderr after a command, and an MCP server appends a
+one-time `sshya note` to a tool reply with the update command for how sshya is
+installed (npm, pnpm, yarn, Bun, npx, or bunx). Nothing is sent besides that
+version request.
+
+```bash
+sshya upgrade                 # check and show the update command
+sshya upgrade --yes           # run the detected package manager update
+sshya upgrade --check --json  # { current, latest, updateAvailable, installMethod, command }
+sshya doctor                  # includes the update status
+```
+
+`sshya update` edits stored connections; `sshya upgrade` updates sshya itself.
+Disable automatic checks and notices with `SSHYA_UPDATE_CHECK=0`,
+`NO_UPDATE_NOTIFIER=1`, or `CI=1` (the actual registry fetch never runs for
+non-TTY/JSON commands, and automatic checks are off when running from source).
+
 ## Features
 
 - **Connect fast.** `s` fuzzy picker ordered by recent use, `s <alias>`, optional fzf, interactive or one-shot `add`.

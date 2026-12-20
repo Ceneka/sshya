@@ -9,6 +9,14 @@ import { ensureControlDir, getControlDir, getControlPersistSeconds, isMultiplexi
 import { poolStatus } from './pool';
 import { executeSshCommand } from './run';
 import { jsonEnabled, printJson } from '../output';
+import {
+  isNewer,
+  isUpdateCheckDisabled,
+  readUpdateCheck,
+  refreshUpdateCheck,
+  updateRefreshDue,
+} from '../update/check';
+import { detectInstallMethod, resolveRealEntryPath } from '../update/install';
 
 export type CheckStatus = 'ok' | 'warn' | 'fail' | 'info';
 
@@ -226,6 +234,76 @@ const checkConfig = (): DoctorCheck => {
   };
 };
 
+interface DoctorUpdateInfo {
+  current: string;
+  latest?: string;
+  updateAvailable: boolean;
+  installMethod: string;
+  command: string;
+  disabled?: boolean;
+  error?: string;
+}
+
+const checkUpdate = async (): Promise<{ check: DoctorCheck; info: DoctorUpdateInfo }> => {
+  const current = pkg.version;
+  const entryPath = process.argv[1];
+  const install = detectInstallMethod(resolveRealEntryPath(entryPath));
+  const baseInfo = { current, installMethod: install.method, command: install.command };
+
+  if (isUpdateCheckDisabled({ env: process.env, entryPath })) {
+    return {
+      check: {
+        id: 'update',
+        status: 'info',
+        summary: `sshya ${current} (update check disabled)`,
+      },
+      info: { ...baseInfo, updateAvailable: false, disabled: true },
+    };
+  }
+
+  let state = readUpdateCheck();
+  let error: string | undefined;
+  if (updateRefreshDue(state)) {
+    const result = await refreshUpdateCheck({ version: current, env: process.env });
+    state = result.state;
+    if (!result.ok) {
+      error = result.error;
+    }
+  }
+
+  const latest = state.latest;
+  if (latest && isNewer(latest, current)) {
+    return {
+      check: {
+        id: 'update',
+        status: 'info',
+        summary: `sshya ${latest} available (you have ${current})`,
+        detail: `Update: ${install.command}`,
+        hint: install.advice,
+      },
+      info: { ...baseInfo, latest, updateAvailable: true },
+    };
+  }
+  if (error) {
+    return {
+      check: {
+        id: 'update',
+        status: 'info',
+        summary: `sshya ${current} (could not check for updates: ${error})`,
+      },
+      info: { ...baseInfo, ...(latest ? { latest } : {}), updateAvailable: false, error },
+    };
+  }
+  return {
+    check: {
+      id: 'update',
+      status: 'ok',
+      summary: `sshya ${current} is up to date${latest ? ` (latest: ${latest})` : ''}`,
+    },
+    info: { ...baseInfo, ...(latest ? { latest } : {}), updateAvailable: false },
+  };
+};
+
 const probeConnections = async (
   connections: Connection[],
   options: DoctorOptions,
@@ -266,6 +344,7 @@ const probeConnections = async (
 export async function doctorCommand(options: DoctorOptions = {}): Promise<void> {
   const json = jsonEnabled(options.json);
   const db = checkDatabase();
+  const update = await checkUpdate();
   const checks: DoctorCheck[] = [
     {
       id: 'runtime',
@@ -279,6 +358,7 @@ export async function doctorCommand(options: DoctorOptions = {}): Promise<void> 
     checkAgent(),
     await checkPool(),
     checkConfig(),
+    update.check,
   ];
 
   const probes = options.probe && db.connections.length > 0
@@ -312,6 +392,7 @@ export async function doctorCommand(options: DoctorOptions = {}): Promise<void> 
           }
         : {}),
       version: pkg.version,
+      update: update.info,
       platform: `${process.platform}/${process.arch}`,
       db: { path: getDbPath(), connections: db.connections.length },
       pool: { supported: isMultiplexingSupported(), dir: getControlDir() },

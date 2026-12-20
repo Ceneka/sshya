@@ -41,6 +41,15 @@ const autoSync = (): Promise<unknown> => {
   return autoSyncInFlight;
 };
 import { CallLog, FEEDBACK_NOTE, instrumentToolCalls, registerReportTool } from './feedback';
+import {
+  isNewer,
+  isUpdateCheckDisabled,
+  readUpdateCheck,
+  refreshUpdateCheck,
+  updateRefreshDue,
+} from '../update/check';
+import { detectInstallMethod, resolveRealEntryPath } from '../update/install';
+import { instrumentUpdateNotice, type McpUpdateNoticeOptions } from './updateNotice';
 import { registerFileTools, buildAtomicWriteCommand, parseAtomicWriteError } from './fileTools';
 import { registerOutputTools } from './outputTools';
 import { aliasNotFound, aliasSuggestions } from './aliasErrors';
@@ -1191,6 +1200,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- `tty: true` forces a remote pseudo-terminal (`-tt`) even though MCP has no local terminal; expect CRLF line endings.',
           '',
           '## Responses',
+          '- One tool reply per MCP server process may carry a one-time `sshya note` announcing a newer sshya release and how to update; checks run at most once a day and can be disabled with SSHYA_UPDATE_CHECK=0.',
           '- Results are compact by default: echoed input (`command`, `remoteCommand`, `target`, `cwd`), empty streams, zero counters, and false flags are omitted. Pass `verbose: true` to `run_command` or `run_on_many` for the full shape.',
           '- `list_connections` and `sshya://connections` return only `alias`, `target`, and non-empty `keyPath`/`remotePath`/`readonly`/`linked`, most recently used first. Use `get_connection` or `print_ssh_command` for ssh args and commands.',
           '- `run_on_many` returns `{total, succeeded, failed}`; duplicate aliases are deduplicated and reported as `summary.duplicates`/`summary.requested`.',
@@ -1250,7 +1260,10 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
   );
 };
 
-export type McpServerOptions = McpPolicyOptions;
+export type McpServerOptions = McpPolicyOptions & {
+  /** Test/override hook; `runMcpServer()` wires the real cache + refresh. */
+  updateNotice?: McpUpdateNoticeOptions;
+};
 
 export const createMcpServer = async (options: McpServerOptions = {}): Promise<McpServer> => {
   // Load the MCP SDK lazily so commands other than `sshya mcp` never evaluate
@@ -1279,17 +1292,48 @@ export const createMcpServer = async (options: McpServerOptions = {}): Promise<M
     },
   );
 
-  if (policy.feedback) {
-    const log = new CallLog();
+  const log = policy.feedback ? new CallLog() : undefined;
+  if (log) {
     instrumentToolCalls(server, log);
-    guardToolStoreErrors(server);
-    await registerTools(server, policy);
+  }
+  guardToolStoreErrors(server);
+  if (options.updateNotice) {
+    instrumentUpdateNotice(server, options.updateNotice);
+  }
+  await registerTools(server, policy);
+  if (log) {
     await registerReportTool(server, policy, log);
-  } else {
-    guardToolStoreErrors(server);
-    await registerTools(server, policy);
   }
   return server;
+};
+
+/**
+ * Real update wiring for `sshya mcp`: read the cached latest version and, when
+ * the cache is stale, run one in-process fetch (never a child process).
+ * `createMcpServer()` stays off by default so tests and embedders never hit
+ * the network unless they pass `updateNotice`.
+ */
+const buildRuntimeUpdateNotice = (): McpUpdateNoticeOptions | undefined => {
+  const entryPath = process.argv[1];
+  if (isUpdateCheckDisabled({ env: process.env, entryPath })) {
+    return undefined;
+  }
+  const current = pkg?.version ?? '0.0.0';
+  const install = detectInstallMethod(resolveRealEntryPath(entryPath));
+  const state = readUpdateCheck();
+  const initial = state.latest && isNewer(state.latest, current) ? state.latest : undefined;
+  const check = updateRefreshDue(state)
+    ? async (): Promise<string | undefined> => {
+      const result = await refreshUpdateCheck({ version: current, env: process.env });
+      return result.ok ? result.latest : undefined;
+    }
+    : undefined;
+  return {
+    current,
+    ...(initial ? { latest: initial } : {}),
+    install,
+    ...(check ? { check } : {}),
+  };
 };
 
 export async function runMcpServer(options: McpServerOptions = {}): Promise<void> {
@@ -1302,7 +1346,11 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
       throw err;
     }
   }
-  const server = await createMcpServer(options);
+  const updateNotice = options.updateNotice ?? buildRuntimeUpdateNotice();
+  const server = await createMcpServer({
+    ...options,
+    ...(updateNotice ? { updateNotice } : {}),
+  });
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const transport = new StdioServerTransport();
   await server.connect(transport);
