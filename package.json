@@ -3,7 +3,7 @@
   "main": "dist/index.js",
   "module": "dist/index.js",
   "type": "module",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "mcpName": "io.github.Ceneka/sshya",
   "description": "SSH for humans and AI agents: a fuzzy connection picker plus a token-efficient JSON CLI and MCP server with pooled connections, bounded output, and guardrails",
   "license": "MIT",
