@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import chalk, { Chalk } from 'chalk';
 import color, { createColor } from './color';
 
-type StyleName = 'red' | 'grey' | 'gray' | 'bold' | 'green' | 'yellow' | 'cyan' | 'blue';
-const STYLES: StyleName[] = ['red', 'grey', 'gray', 'bold', 'green', 'yellow', 'cyan', 'blue'];
+type StyleName = 'red' | 'grey' | 'gray' | 'bold' | 'dim' | 'green' | 'yellow' | 'cyan' | 'blue';
+const STYLES: StyleName[] = ['red', 'grey', 'gray', 'bold', 'dim', 'green', 'yellow', 'cyan', 'blue'];
 const LEVELS = [0, 1, 2, 3] as const;
 
 const SAMPLES = [
@@ -90,6 +90,7 @@ describe('ANSI output parity with chalk', () => {
 		expect(c.grey('x')).toBe('\u001B[90mx\u001B[39m');
 		expect(c.gray('x')).toBe('\u001B[90mx\u001B[39m');
 		expect(c.bold('x')).toBe('\u001B[1mx\u001B[22m');
+		expect(c.dim('x')).toBe('\u001B[2mx\u001B[22m');
 		expect(c.bold.red('x')).toBe('\u001B[1m\u001B[31mx\u001B[39m\u001B[22m');
 		expect(c.red.bold('x')).toBe('\u001B[31m\u001B[1mx\u001B[22m\u001B[39m');
 		expect(c.grey.bold('x')).toBe('\u001B[90m\u001B[1mx\u001B[22m\u001B[39m');

@@ -370,6 +370,7 @@ const buildCleanEnv = (): NodeJS.ProcessEnv => {
     'SSHYA_CONTROL_PERSIST',
     'SSHYA_MCP_ALLOW',
     'SSHYA_MCP_READ_ONLY',
+    'SSHYA_UPDATE_CHECK',
   ]) {
     delete env[key];
   }
@@ -425,6 +426,7 @@ export const createIsolation = (
     SSHYA_CONTROL_DIR: poolDir,
     SSHYA_SSH_BIN: sshWrapper,
     SSHYA_SCP_BIN: scpWrapper,
+    SSHYA_UPDATE_CHECK: '0',
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
     NO_COLOR: '1',

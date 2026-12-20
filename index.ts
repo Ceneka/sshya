@@ -59,6 +59,53 @@ program.hook('preAction', async (_thisCommand, actionCommand) => {
   }
 });
 
+// Human CLI update notice: one dim stderr line after commands that are not
+// streams/raw output/long-lived sessions. The gate below is intentionally
+// cheap so non-TTY and JSON/agent runs never import the update module or touch
+// update-check.json.
+const UPDATE_NOTICE_SKIP_COMMANDS = new Set([
+  'run', 'exec', 'connect', 'ssh', 'go', 's', 'fzf', 'print', 'mcp',
+  '__sync', '__update-check', 'export', 'output', 'upgrade', 'self-update', 'doctor',
+]);
+
+const updateNoticeEnvDisabled = (): boolean => {
+  const check = process.env.SSHYA_UPDATE_CHECK?.trim().toLowerCase();
+  if (check === '0' || check === 'false' || check === 'no' || check === 'off') {
+    return true;
+  }
+  if (process.env.NO_UPDATE_NOTIFIER?.trim()) {
+    return true;
+  }
+  const ci = process.env.CI?.trim().toLowerCase();
+  if (ci && !['0', 'false', 'no', 'off'].includes(ci)) {
+    return true;
+  }
+  const entry = process.argv[1] ?? '';
+  return /\.ts$/i.test(entry);
+};
+
+program.hook('postAction', async (_thisCommand, actionCommand) => {
+  try {
+    const commandName = actionCommand.name();
+    if (UPDATE_NOTICE_SKIP_COMMANDS.has(commandName)) {
+      return;
+    }
+    if (!process.stderr.isTTY || !process.stdout.isTTY) {
+      return;
+    }
+    if (jsonEnabled(actionCommand.opts().json === true) || updateNoticeEnvDisabled()) {
+      return;
+    }
+    const { notifyUpdateForCli } = await import('./src/update/notice');
+    await notifyUpdateForCli({
+      commandName: actionCommand.name(),
+      entryPath: process.argv[1],
+    });
+  } catch {
+    // Never let the update notice affect a command's output or exit code.
+  }
+});
+
 const secondsToMs = (value?: string): number | undefined => {
   if (value === undefined) {
     return undefined;
@@ -553,12 +600,29 @@ program
   .option('--json', 'Machine-readable JSON output')
   .action(async (options: { json?: boolean }) => (await import('./src/link/commands')).syncCommand(options));
 
+program
+  .command('upgrade')
+  .aliases(['self-update'])
+  .description('Check for a newer sshya release and update sshya itself')
+  .option('--check', 'Only report the latest version and update command')
+  .option('--yes', 'Run the detected package manager update command')
+  .option('--json', 'Machine-readable JSON output')
+  .action(async (options: { check?: boolean; yes?: boolean; json?: boolean }) => {
+    const { upgradeCommand } = await import('./src/update/command');
+    return upgradeCommand(options);
+  });
+
 // Internal: the detached auto-sync child. Deliberately hidden and absent from
 // AUTO_SYNC_COMMANDS so it never recurses into another preAction sync.
 program
   .command('__sync', { hidden: true })
   .description('Internal: refresh linked connections in the background')
   .action(async () => (await import('./src/link/autoSync')).backgroundSyncCommand());
+
+program
+  .command('__update-check', { hidden: true })
+  .description('Internal: refresh the cached sshya update check')
+  .action(async () => (await import('./src/update/notice')).backgroundUpdateCheckCommand());
 
 program
   .command('path')
