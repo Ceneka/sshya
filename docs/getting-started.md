@@ -8,12 +8,24 @@ The published package is plain ESM JavaScript with a `#!/usr/bin/env node` sheba
 
 ```bash
 npm install -g sshya       # installs the `sshya` and `s` commands
-npx -y sshya --help        # or run it without installing
 ```
 
-Bun users can install the same package with `bun add -g sshya`, or run it with `bunx sshya --help`.
+Bun users can install the same package with `bun add -g sshya`.
+
+A global install is the recommended setup, for the terminal and for [MCP clients](./mcp.md#client-setup): commands start right away and `sshya upgrade --yes` updates it. To try sshya without installing it, run `npx -y sshya --help` or `bunx sshya --help`; `npx` adds up to about a second to every start.
 
 Installing exposes two commands: `sshya` for management, and `s` as a shortcut to connect. No shell rc changes are required.
+
+### Native binary (experimental)
+
+With Bun 1.5 or newer you can compile the installed package into a native executable that starts in about 10 ms and needs neither Node.js nor Bun to run. It takes about 70 MB:
+
+```bash
+bun add -g sshya
+bun compile --trim ~/.bun/install/global/node_modules/sshya/dist/index.js --outfile ~/.local/bin/sshya
+```
+
+Bun's ahead-of-time compiler is still experimental, and `sshya upgrade` does not update the binary: after each update, run both commands again. The `s` shortcut keeps running the JavaScript package. Make sure `~/.local/bin` comes before `~/.bun/bin` in your `PATH`.
 
 ## Add your first connection
 

@@ -2,7 +2,7 @@
 
 > SSH for humans and AI agents: a fuzzy connection picker plus a token-efficient JSON CLI and MCP server with pooled connections, bounded output, stable error kinds, and guardrails.
 
-sshya wraps your system OpenSSH. Install with `npm install -g sshya` (Node.js >= 20) or run the MCP server with `npx -y sshya mcp`. No API keys or required environment variables; optional settings include `SSHYA_DB`, `SSHYA_MCP_ALLOW`, `SSHYA_MCP_READ_ONLY`, `SSHYA_MCP_LOCK_STORE`, `SSHYA_HOST_KEY_CHECKING`, and `SSHYA_UPDATE_CHECK=0` (disables automatic update checks/notices; `sshya upgrade` checks manually).
+sshya wraps your system OpenSSH. Install with `npm install -g sshya` (Node.js >= 20), then run the MCP server with `sshya mcp` (or `npx -y sshya mcp` without installing). No API keys or required environment variables; optional settings include `SSHYA_DB`, `SSHYA_MCP_ALLOW`, `SSHYA_MCP_READ_ONLY`, `SSHYA_MCP_LOCK_STORE`, `SSHYA_HOST_KEY_CHECKING`, and `SSHYA_UPDATE_CHECK=0` (disables automatic update checks/notices; `sshya upgrade` checks manually).
 
 ## Documentation
 
