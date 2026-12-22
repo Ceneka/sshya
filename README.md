@@ -58,7 +58,7 @@ sshya copy -r web ./dist /var/www
 <td valign="top">
 
 ```bash
-claude mcp add sshya -- npx -y sshya mcp
+claude mcp add sshya -- sshya mcp
 ```
 
 - 18 MCP tools: run commands, fan out to a fleet, read, grep and edit remote files, page saved output
@@ -122,24 +122,31 @@ More in [Getting started](docs/getting-started.md).
 
 ### For agents
 
-Add the MCP server to your client:
+Install sshya globally, then add the MCP server to your client:
 
 ```bash
+npm install -g sshya
+
 # Claude Code
-claude mcp add sshya -- npx -y sshya mcp
+claude mcp add sshya -- sshya mcp
 
 # Codex CLI
-codex mcp add sshya -- npx -y sshya mcp
+codex mcp add sshya -- sshya mcp
 ```
 
 ```jsonc
 // Claude Desktop, Cursor, Windsurf, ... (mcpServers)
 {
   "mcpServers": {
-    "sshya": { "command": "npx", "args": ["-y", "sshya", "mcp"] }
+    "sshya": { "command": "sshya", "args": ["mcp"] }
   }
 }
 ```
+
+A global install starts faster than `npx`, which adds up to about a second to
+every server start, and `sshya upgrade --yes` keeps it current. Prefer not to install
+anything? Use `npx -y sshya mcp` instead. If your client cannot find `sshya`, see
+[Client setup](docs/mcp.md#client-setup).
 
 Then just ask:
 
@@ -161,8 +168,8 @@ Scope the server before handing it to a model:
 {
   "mcpServers": {
     "sshya": {
-      "command": "npx",
-      "args": ["-y", "sshya", "mcp", "--aliases", "stg-*,web", "--read-only"]
+      "command": "sshya",
+      "args": ["mcp", "--aliases", "stg-*,web", "--read-only"]
     }
   }
 }

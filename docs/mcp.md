@@ -2,14 +2,22 @@
 
 This guide covers connecting MCP-capable agents to `sshya mcp`, the tools and resources it exposes, how responses are bounded and compacted, and the opt-in agent feedback workflow.
 
-`sshya mcp` starts a stdio MCP server that exposes the same connection store and operations as the CLI to MCP-capable agents. The published package is plain Node.js, so `npx -y sshya mcp` works even on machines without Bun.
+`sshya mcp` starts a stdio MCP server that exposes the same connection store and operations as the CLI to MCP-capable agents. The published package is plain Node.js, so it works on machines without Bun.
 
 ## Client setup
+
+Install sshya once, then point your client at the `sshya` command:
+
+```bash
+npm install -g sshya     # or: bun add -g sshya
+```
+
+This is the recommended setup: it skips the work `npx` does on every launch (up to about a second), and you choose when to update with `sshya upgrade --yes`. To avoid a global install, see [Without installing](#without-installing).
 
 ### Claude Code
 
 ```bash
-claude mcp add sshya -- npx -y sshya mcp
+claude mcp add sshya -- sshya mcp
 ```
 
 ### Claude Desktop / Cursor
@@ -20,27 +28,12 @@ Use an `mcpServers` configuration:
 {
   "mcpServers": {
     "sshya": {
-      "command": "npx",
-      "args": ["-y", "sshya", "mcp"]
+      "command": "sshya",
+      "args": ["mcp"]
     }
   }
 }
 ```
-
-Bun alternative:
-
-```json
-{
-  "mcpServers": {
-    "sshya": {
-      "command": "bunx",
-      "args": ["sshya", "mcp"]
-    }
-  }
-}
-```
-
-If sshya is installed globally, `"command": "sshya", "args": ["mcp"]` also works.
 
 ### Codex CLI
 
@@ -48,9 +41,24 @@ Add to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.sshya]
-command = "npx"
-args = ["-y", "sshya", "mcp"]
+command = "sshya"
+args = ["mcp"]
 ```
+
+### Without installing
+
+Replace the command with `npx` (or `bunx`) in any of the examples above:
+
+| Runner | `command` | `args` |
+| --- | --- | --- |
+| Node.js | `npx` | `["-y", "sshya", "mcp"]` |
+| Bun | `bunx` | `["sshya", "mcp"]` |
+
+### If the client cannot find `sshya`
+
+Desktop apps often start with a shorter `PATH` than your terminal, which is common when Node.js comes from nvm, fnm, or Volta. Run `which sshya` (`where sshya` on Windows) and use that full path as `command`. If the server then fails because `node` is not found, set `command` to the full path of `node` and point `args` at the installed script, which lives under the folder printed by `npm root -g`: `["<npm root -g>/sshya/dist/index.js", "mcp"]`.
+
+With a version manager, global packages belong to one Node.js version: reinstall sshya and update the path after switching.
 
 ### Isolated workspace with `SSHYA_DB`
 
@@ -60,8 +68,8 @@ Add an `env` block with `SSHYA_DB` to keep an agent on its own connection store:
 {
   "mcpServers": {
     "sshya": {
-      "command": "npx",
-      "args": ["-y", "sshya", "mcp"],
+      "command": "sshya",
+      "args": ["mcp"],
       "env": { "SSHYA_DB": "/home/me/.sshya/agent-sshm.json" }
     }
   }
