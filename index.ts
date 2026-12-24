@@ -2,7 +2,7 @@
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Command, CommanderError, InvalidArgumentError } from 'commander';
+import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
 import pkg from './package.json' with { type: "json" };
 import { parseByteSize, type CaptureMode } from './src/helpers/capture';
 import { installPipeErrorHandlers, isExitPromptError } from './src/helpers/process';
@@ -21,6 +21,8 @@ const version = pkg?.version ?? '1.0.0';
 
 const program = new Command();
 let commanderErrorsSuppressed = false;
+program.addHelpText('after', `
+AI agents: \`sshya skill show\` prints the rules and recipes for using this CLI.`);
 program.exitOverride();
 program.configureOutput({
   // JSON mode reports parse errors as a structured payload from the catch
@@ -65,7 +67,7 @@ program.hook('preAction', async (_thisCommand, actionCommand) => {
 // update-check.json.
 const UPDATE_NOTICE_SKIP_COMMANDS = new Set([
   'run', 'exec', 'connect', 'ssh', 'go', 's', 'fzf', 'print', 'mcp',
-  '__sync', '__update-check', 'export', 'output', 'upgrade', 'self-update', 'doctor',
+  '__sync', '__update-check', 'export', 'output', 'upgrade', 'self-update', 'doctor', 'skill',
 ]);
 
 const updateNoticeEnvDisabled = (): boolean => {
@@ -599,6 +601,31 @@ program
   .description('Pull servers from the linked lazybackup instance now')
   .option('--json', 'Machine-readable JSON output')
   .action(async (options: { json?: boolean }) => (await import('./src/link/commands')).syncCommand(options));
+
+const skill = program
+  .command('skill')
+  .description('Install or read the Agent Skill that teaches AI agents to use sshya');
+
+skill
+  .command('status', { isDefault: true })
+  .description('Show where the skill is installed and whether it is up to date')
+  .option('--json', 'Machine-readable JSON output')
+  .action(async (options: { json?: boolean }) => (await import('./src/skill/commands')).skillStatusCommand(options));
+
+skill
+  .command('install')
+  .description('Install or refresh the skill for the agents found on this machine')
+  .addOption(new Option('--agent <name>', 'claude (~/.claude/skills), agents (~/.agents/skills: Codex, OpenCode, ...), or all')
+    .choices(['claude', 'agents', 'all']))
+  .option('--project', 'Install in the current project instead of your home folder')
+  .option('--dir <path>', 'Install in another skills folder')
+  .option('--json', 'Machine-readable JSON output')
+  .action(async options => (await import('./src/skill/commands')).skillInstallCommand(options));
+
+skill
+  .command('show')
+  .description('Print the skill')
+  .action(async () => (await import('./src/skill/commands')).skillShowCommand());
 
 program
   .command('upgrade')

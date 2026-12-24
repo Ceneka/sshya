@@ -2,6 +2,14 @@
 
 This guide explains how agents and scripts should call the `sshya` CLI one command at a time, what the JSON output contains, and how to handle failures, output limits, timeouts, and secrets.
 
+## Agent Skill
+
+`sshya skill install` teaches Claude Code, Codex, OpenCode, and other agents that read skill folders how to use this CLI. It writes `sshya/SKILL.md` to `~/.claude/skills` and/or `~/.agents/skills`, depending on which agents it finds.
+
+- `--agent claude|agents|all` picks the folders, `--project` installs in the current project, and `--dir <path>` uses any other skills folder.
+- `sshya skill` shows whether each copy is `current`, `outdated`, or `missing`. Run `install` again after an upgrade to refresh it; a replaced file with different content is kept as `SKILL.md.bak`.
+- `sshya skill show` prints the skill without installing it.
+
 ## Execution model
 
 sshya is designed for agents that call it one command at a time:

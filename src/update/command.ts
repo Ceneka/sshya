@@ -1,6 +1,7 @@
 import { spawnSync } from 'child_process';
 import chalk from '../lib/color';
 import { jsonEnabled, printJson } from '../output';
+import { hasInstalledSkill } from '../skill/install';
 import { CURRENT_VERSION, isNewer, refreshUpdateCheck } from './check';
 import { detectInstallMethod, resolveRealEntryPath } from './install';
 
@@ -111,4 +112,8 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
     return;
   }
   process.exitCode = spawned.status ?? 1;
+  if (spawned.status === 0 && hasInstalledSkill()) {
+    // This process still carries the old skill; only the new version can refresh it.
+    console.log(chalk.grey('Run `sshya skill install` to refresh the installed agent skill.'));
+  }
 }

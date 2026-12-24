@@ -41,6 +41,12 @@ sshya run web --json -- 'df -h / && free -m'
 sshya run web --json -- 'cd /srv/app && git status --short'
 ```
 
+Scripts and nested quoting (piped stdin reaches the remote command, so nothing needs escaping):
+```bash
+sshya run web --json -- 'bash -s' < ./check.sh
+sshya run web --json -- 'docker exec -i app php' < ./query.php
+```
+
 Many hosts (CLI loop; MCP `run_on_many` does it in one call):
 ```bash
 for h in web db cache; do sshya run "$h" --json -- uptime; done
