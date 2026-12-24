@@ -157,7 +157,14 @@ Then just ask:
 No MCP? Agents that drive a shell can use the CLI directly:
 `sshya run web --json -- <command>`, `sshya list --json`, `sshya test web --json`.
 The [sshya Agent Skill](skills/sshya/SKILL.md) packages those rules and recipes
-for shell-capable agents (`npx skills add Ceneka/sshya`).
+for shell-capable agents. Install it with the CLI, so it always matches your version:
+
+```bash
+sshya skill install           # Claude Code and/or the shared ~/.agents/skills folder
+sshya skill                   # where it is installed and whether it is up to date
+```
+
+`npx skills add Ceneka/sshya` works too.
 See [MCP server](docs/mcp.md) and [Using sshya from agents](docs/agents.md).
 
 ## Give an agent exactly what it needs

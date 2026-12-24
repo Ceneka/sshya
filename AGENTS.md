@@ -93,6 +93,7 @@
 - `s`: Shortcut entrypoint that always runs `connect` (interactive picker or alias)
 - `mcp`: Starts the stdio MCP server (`--aliases a,b`, `--read-only`, `--lock-store`, `--feedback`)
 - `upgrade [--check] [--yes] [--json]` (alias `self-update`): Update sshya itself (`update` remains the connection editor); see Update check above
+- `skill [status|install|show]` (`src/skill/`): `skills/sshya/SKILL.md` is inlined with a `type: 'text'` import, so the installed skill always matches the CLI version. `install [--agent claude|agents|all] [--project] [--dir PATH] [--json]` writes `<skills>/sshya/SKILL.md` for the detected agents (`~/.claude` or `CLAUDE_CONFIG_DIR` → `claude`; `~/.agents` or `~/.codex` → `agents`; none → both), is idempotent, and keeps replaced content as `SKILL.md.bak`. `upgrade --yes` reminds the user to refresh an installed skill. Update the skill when CLI behavior that agents rely on changes
 - `reports [list|show|open|export|clear]`: Review agent problem reports from `--feedback` (`src/connection/reports.ts`)
 - `link set|show|unset` / `sync`: lazybackup link (see above)
 
