@@ -113,6 +113,7 @@ npm install -g sshya                     # installs `sshya` and `s`
 sshya add web root@203.0.113.10 --port 2222 --key ~/.ssh/id_ed25519
 s                                        # pick a server and connect
 sshya run web -- uptime                  # one-off command
+sshya run-many web,db,cache uptime       # the same on several hosts in parallel
 sshya copy --download web /var/log/app.log ./
 sshya doctor --probe                     # check ssh, keys, agent, and every host
 ```
@@ -155,7 +156,7 @@ Then just ask:
 > *"Tail the nginx error log on web and explain the 502s."*
 
 No MCP? Agents that drive a shell can use the CLI directly:
-`sshya run web --json -- <command>`, `sshya list --json`, `sshya test web --json`.
+`sshya list`, `sshya run web '<command>'`, `sshya run-many web,db '<command>'`. Add `--json` when a script parses the result.
 The [sshya Agent Skill](skills/sshya/SKILL.md) packages those rules and recipes
 for shell-capable agents. Install it with the CLI, so it always matches your version:
 

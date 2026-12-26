@@ -489,6 +489,30 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
         expect(payload.target).toBe(`${sshd.user}@${sshd.host}:${sshd.port}`);
       }, 60_000);
 
+      test('returns while a background job it started keeps running', () => {
+        const base = isolation();
+        const command = "cd / && nohup sleep 25 >/dev/null 2>&1 </dev/null & echo pid=$!; exit 4";
+        for (const json of [false, true]) {
+          const result = runCli(variant, base, ['run', 'alpha', '--timeout', '15', ...(json ? ['--json'] : []), '--', command]);
+          expect(result.status).toBe(4);
+          const stdout = json ? parseJson<RunPayload>(result, 'background job').stdout : result.stdout;
+          expect(stdout).toMatch(/^pid=\d+\n$/);
+          expect(result.stdout + result.stderr).not.toContain('__sshya_exit');
+          const pid = Number(stdout.trim().slice('pid='.length));
+          expect(() => process.kill(pid, 0)).not.toThrow();
+          process.kill(pid);
+        }
+      }, 60_000);
+
+      test('run-many runs on every alias and exits 1 when one fails', () => {
+        const base = isolation();
+        const result = runCli(variant, base, ['run-many', '--json', 'alpha,missing', '--', 'echo hi']);
+        expect(result.status).toBe(1);
+        const payload = parseJson<{ results: Array<{ alias: string; ok: boolean; stdout: string; errorKind?: string }> }>(result, 'run-many');
+        expect(payload.results[0]).toMatchObject({ alias: 'alpha', ok: true, stdout: 'hi\n' });
+        expect(payload.results[1]).toMatchObject({ alias: 'missing', ok: false, errorKind: 'alias_not_found' });
+      }, 60_000);
+
       test('passes a remote non-zero exit code through', () => {
         const base = isolation();
         const result = runCli(variant, base, [

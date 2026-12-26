@@ -279,6 +279,28 @@ describe('MCP alias allowlist', () => {
     });
   });
 
+  test('names only allowed aliases in the instructions', async () => {
+    seed([{ alias: 'web' }, { alias: 'stg-web' }, { alias: 'stg-db' }]);
+    await withServer({ aliases: 'stg-*' }, async (client) => {
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toMatch(/Aliases when this session started: (stg-web, stg-db|stg-db, stg-web)\./);
+      expect(instructions).not.toContain('Read the sshya://guide resource before');
+    });
+  });
+
+  test('points to list_connections when there are no aliases, too many, or a broken store', async () => {
+    const expectListing = () => withServer({}, async (client) => {
+      expect(client.getInstructions()).toContain('Call list_connections for the aliases');
+      expect(client.getInstructions()).not.toContain('Aliases when this session started');
+    });
+    seed([]);
+    await expectListing();
+    seed(Array.from({ length: 41 }, (_, i) => ({ alias: `host-${i}` })));
+    await expectListing();
+    fs.writeFileSync(process.env.SSHYA_DB!, '{broken');
+    await expectListing();
+  });
+
   test('refuses every alias-targeting tool before touching the host', async () => {
     seed([{ alias: 'web' }, { alias: 'db' }]);
 

@@ -30,6 +30,7 @@ import {
 } from '../helpers/secrets';
 import { createOutputSpill, spillPaths } from '../helpers/spill';
 import { clampTimeoutMs } from '../helpers/timer';
+import { createExitMark, ExitMarkFilter, startsBackgroundJob, withExitMark } from '../helpers/exitMark';
 import { commandErrorPayload, jsonEnabled, printJson } from '../output';
 
 export type OutputMode = 'inherit' | 'capture';
@@ -121,6 +122,8 @@ export interface RunResult {
   timedOut: boolean;
   /** True on timeout: only local waiting stopped; the remote command may still run. */
   remoteMayStillRun?: boolean;
+  /** True when the command ended but a job it left running still held the output. */
+  backgroundJob?: boolean;
   durationMs: number;
   /** Effective timeout in milliseconds; null when no timeout was set. */
   timeoutMs: number | null;
@@ -180,6 +183,11 @@ const SIGTERM_GRACE_MS = 500;
 /** Last-resort settle delay after SIGKILL if the child never emits `exit`. */
 const KILL_SETTLE_MS = 500;
 
+/** Silence, after the main remote shell exits, before leaving a background job behind. */
+const BACKGROUND_QUIET_MS = 2_000;
+
+const BACKGROUND_JOB_HINT = 'The command finished and left a background job running; later output from that job is not captured. Use `wait` if you need it.';
+
 const resolveSshBinary = (): string => process.env.SSHYA_SSH_BIN?.trim() || 'ssh';
 
 /**
@@ -219,8 +227,13 @@ export const executeSshCommand = async (
   });
 
   const remoteCommand = buildRemoteCommandLine(connection, command, { cwd: options.cwd, secrets });
+  // An inline stdin script (`bash -s`) can start the background job too.
+  const exitMark = options.tty !== true && remoteCommand
+    && (startsBackgroundJob(command) || (options.stdin !== undefined && startsBackgroundJob(options.stdin.toString())))
+    ? createExitMark()
+    : undefined;
   if (remoteCommand) {
-    args.push(remoteCommand);
+    args.push(exitMark ? withExitMark(remoteCommand, exitMark) : remoteCommand);
   }
 
   // Spill is opt-in and disabled when secrets are present: a saved copy could
@@ -255,7 +268,8 @@ export const executeSshCommand = async (
   const stdinMode = hasSecrets || hasInlineStdin || hasStdinStream
     ? 'pipe'
     : mode === 'inherit' ? 'inherit' : 'ignore';
-  const stdio: StdioOptions = mode === 'inherit'
+  // The exit mark has to be filtered out, so stdout cannot go straight to ours.
+  const stdio: StdioOptions = mode === 'inherit' && !exitMark
     ? [stdinMode, 'inherit', 'pipe']
     : [stdinMode, 'pipe', 'pipe'];
 
@@ -368,25 +382,63 @@ export const executeSshCommand = async (
     let timedOut = false;
     let settled = false;
     let spawnError: string | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
     const uninstallSignals = options.forwardSignals === true
       ? installSignalForwarding(killChild)
       : undefined;
 
-    child.stdout?.on('data', (chunk: Buffer | string) => {
+    const stdoutFilter = exitMark ? new ExitMarkFilter(exitMark) : undefined;
+    const stderrFilter = exitMark ? new ExitMarkFilter(exitMark) : undefined;
+    let backgroundTimer: NodeJS.Timeout | undefined;
+    let backgroundJob = false;
+
+    /** Once the main shell is gone, wait only while a leftover job still writes. */
+    const watchBackgroundJob = (): void => {
+      drainTimer?.refresh();
+      const code = stdoutFilter?.exitCode;
+      if (settled || code === undefined || stderrFilter?.exitCode === undefined) {
+        return;
+      }
+      if (backgroundTimer) {
+        backgroundTimer.refresh();
+        return;
+      }
+      backgroundTimer = setTimeout(() => {
+        backgroundJob = true;
+        finish(code, null);
+        killChild('SIGTERM');
+        child.unref();
+        setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) killChild('SIGKILL');
+        }, SIGTERM_GRACE_MS).unref?.();
+      }, BACKGROUND_QUIET_MS);
+    };
+
+    const onStdout = (chunk: Buffer): void => {
       stdoutCapture?.write(chunk);
+      if (mode === 'inherit') {
+        process.stdout.write(chunk);
+      }
       if (keepStdoutBytes && stdoutBuffered < maxOutputBytes) {
-        const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-        const take = Math.min(buffer.length, maxOutputBytes - stdoutBuffered);
-        stdoutChunks.push(take === buffer.length ? buffer : buffer.subarray(0, take));
+        const take = Math.min(chunk.length, maxOutputBytes - stdoutBuffered);
+        stdoutChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
         stdoutBuffered += take;
       }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer | string) => {
+    };
+    const onStderr = (chunk: Buffer): void => {
       stderrCapture.write(chunk);
       if (mode === 'inherit') {
         process.stderr.write(chunk);
       }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      onStdout(stdoutFilter ? stdoutFilter.push(chunk) : chunk);
+      if (exitMark) watchBackgroundJob();
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      onStderr(stderrFilter ? stderrFilter.push(chunk) : chunk);
+      if (exitMark) watchBackgroundJob();
     });
 
     let activeStdinStream: NodeJS.ReadableStream | undefined;
@@ -417,7 +469,6 @@ export const executeSshCommand = async (
     let killTimer: NodeJS.Timeout | undefined;
     let forceKillTimer: NodeJS.Timeout | undefined;
     let settleTimer: NodeJS.Timeout | undefined;
-    let drainTimer: NodeJS.Timeout | undefined;
 
     if (remainingTimeoutMs) {
       killTimer = setTimeout(() => {
@@ -444,6 +495,7 @@ export const executeSshCommand = async (
       if (forceKillTimer) clearTimeout(forceKillTimer);
       if (settleTimer) clearTimeout(settleTimer);
       if (drainTimer) clearTimeout(drainTimer);
+      if (backgroundTimer) clearTimeout(backgroundTimer);
       uninstallSignals?.();
 
       // Drop our ends of the pipes. A ControlMaster that outlived the client
@@ -462,6 +514,11 @@ export const executeSshCommand = async (
         }
         activeStdinStream = undefined;
       }
+
+      const heldStdout = stdoutFilter?.flush();
+      if (heldStdout?.length) onStdout(heldStdout);
+      const heldStderr = stderrFilter?.flush();
+      if (heldStderr?.length) onStderr(heldStderr);
 
       if (timedOut) {
         stderrCapture.write(`[sshya] timed out after ${timeoutMs} ms\n`);
@@ -516,6 +573,9 @@ export const executeSshCommand = async (
         ? spillSummary.outputId
         : undefined;
       let hint = failure?.hint;
+      if (backgroundJob) {
+        hint = hint ? `${hint} ${BACKGROUND_JOB_HINT}` : BACKGROUND_JOB_HINT;
+      }
       if (outputId) {
         const retrieval = `Output was truncated; use read_output with grep or offset on outputId ${outputId} (saved: ${spilledStreams.join(', ')}) instead of re-running the command.`
           + (spillSummary.spillTruncated ? ' The saved copy was capped at SSHYA_SPILL_MAX.' : '');
@@ -543,6 +603,7 @@ export const executeSshCommand = async (
         ...(stdoutTruncated || stderrTruncated ? { truncation: outputMode } : {}),
         timedOut,
         ...(timedOut ? { remoteMayStillRun: true } : {}),
+        ...(backgroundJob ? { backgroundJob: true } : {}),
         durationMs: Date.now() - startedAt,
         timeoutMs: timeoutMs ?? null,
         reused,
@@ -723,6 +784,8 @@ export async function runConnectionPrompt(
     if (result.hint) {
       console.error(chalk.grey(`Hint: ${result.hint}`));
     }
+  } else if (result.backgroundJob && result.hint) {
+    console.error(chalk.grey(`Hint: ${result.hint}`));
   }
 
   process.exitCode = result.timedOut ? 124 : (result.exitCode ?? 1);

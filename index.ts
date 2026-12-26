@@ -43,7 +43,7 @@ program.configureOutput({
 // After the first successful sync it runs detached, so a slow lazybackup never
 // delays the command; see src/link/background.ts.
 const AUTO_SYNC_COMMANDS = new Set([
-  'connect', 'run', 'copy', 'print', 'show', 'list', 'remove', 'update', 'test', 'doctor', 'export', 'fzf',
+  'connect', 'run', 'run-many', 'copy', 'print', 'show', 'list', 'remove', 'update', 'test', 'doctor', 'export', 'fzf',
 ]);
 
 program.hook('preAction', async (_thisCommand, actionCommand) => {
@@ -66,7 +66,7 @@ program.hook('preAction', async (_thisCommand, actionCommand) => {
 // cheap so non-TTY and JSON/agent runs never import the update module or touch
 // update-check.json.
 const UPDATE_NOTICE_SKIP_COMMANDS = new Set([
-  'run', 'exec', 'connect', 'ssh', 'go', 's', 'fzf', 'print', 'mcp',
+  'run', 'exec', 'run-many', 'connect', 'ssh', 'go', 's', 'fzf', 'print', 'mcp',
   '__sync', '__update-check', 'export', 'output', 'upgrade', 'self-update', 'doctor', 'skill',
 ]);
 
@@ -267,7 +267,45 @@ Secrets:
     });
   });
 
+const runManyCommand = program
+  .command('run-many <aliases> [command...]')
+  .usage('[options] <alias,alias,...> [command...]')
+  .description('Run one command on several connections in parallel')
+  .option('--connect-timeout <seconds>', 'SSH ConnectTimeout in seconds', '10')
+  .option('--timeout <seconds>', 'Stop waiting for each host after this many seconds (0 disables the 120s default)', parseTimeoutSeconds)
+  .option('--no-cwd', 'Do not cd into each connection remote path first')
+  .option('--accept-new-host-key', 'Trust unknown host keys on first contact (TOFU)')
+  .option('--strict-host-key', 'Fail if a host key is not already known')
+  .option('--json', 'Machine-readable JSON output')
+  .addHelpText('after', `
+Prints one block per host in the order given and exits 1 if any host failed.
+
+Example:
+  sshya run-many web,db,cache 'df -h /'
+`)
+  .action(async (aliases: string, commandParts: string[] | undefined, options: {
+    connectTimeout?: string;
+    timeout?: string;
+    cwd?: boolean;
+    acceptNewHostKey?: boolean;
+    strictHostKey?: boolean;
+    json?: boolean;
+  }) => {
+    const [{ runManyCommand: runMany }, { resolveRunTimeoutMs }] = await Promise.all([
+      import('./src/connection/runMany'),
+      import('./src/connection/run'),
+    ]);
+    return runMany(aliases, commandParts ?? [], {
+      connectTimeout: Number(options.connectTimeout) || 10,
+      timeoutMs: resolveRunTimeoutMs(options.timeout, { json: options.json, stdoutIsTTY: false }),
+      cwd: options.cwd !== false,
+      hostKeyChecking: await resolveHostKeyChecking(options),
+      json: !!options.json,
+    });
+  });
+
 const RUN_OPTION_SPECS = optionSpecsFor(runCommand);
+const RUN_MANY_OPTION_SPECS = optionSpecsFor(runManyCommand);
 const RUN_COMMAND_NAMES = [runCommand.name(), ...runCommand.aliases()];
 const ROOT_OPTION_SPECS = optionSpecsFor(program);
 
@@ -726,9 +764,9 @@ async function runFromProcess() {
   // `run web ls -la`: insert `--` before the remote command so its flags are
   // not parsed as sshya options; existing `--` separators stay untouched.
   const userArgs = insertRunCommandSeparator(
-    normalizedArgs,
-    RUN_OPTION_SPECS,
-    RUN_COMMAND_NAMES,
+    insertRunCommandSeparator(normalizedArgs, RUN_OPTION_SPECS, RUN_COMMAND_NAMES, ROOT_OPTION_SPECS),
+    RUN_MANY_OPTION_SPECS,
+    [runManyCommand.name()],
     ROOT_OPTION_SPECS,
   );
   const wantsJson = argvRequestsJson(userArgs);

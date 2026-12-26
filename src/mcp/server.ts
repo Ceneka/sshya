@@ -185,6 +185,7 @@ type RunLike = {
   stderrTruncated?: boolean;
   timedOut?: boolean;
   remoteMayStillRun?: boolean;
+  backgroundJob?: boolean;
   durationMs?: number;
   timeoutMs?: number | null;
   signal?: NodeJS.Signals | null;
@@ -231,6 +232,7 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
     if (result.remoteMayStillRun !== false) out.remoteMayStillRun = true;
     if (result.timeoutMs !== undefined && result.timeoutMs !== null) out.timeoutMs = result.timeoutMs;
   }
+  if (result.backgroundJob === true) out.backgroundJob = true;
   if (result.signal !== undefined && result.signal !== null) out.signal = result.signal;
   if (typeof result.durationMs === 'number' && (result.durationMs > 5000 || result.timedOut === true)) {
     out.durationMs = result.durationMs;
@@ -273,6 +275,26 @@ const compactRun = (result: RunResult, verbose: boolean): Record<string, unknown
 
 const sortByLastUsed = (a: Connection, b: Connection): number =>
   (b.lastUsed ?? 0) - (a.lastUsed ?? 0);
+
+/** Above this, names in the instructions would cost more than one list_connections call. */
+const MAX_INSTRUCTION_ALIASES = 40;
+
+/** Naming the aliases up front saves the list_connections call most sessions start with. */
+const aliasInstruction = (policy: McpPolicy): string => {
+  const purpose = "Runs commands and edits files on the user's servers over SSH.";
+  let aliases: string[] = [];
+  try {
+    aliases = [...getConnections()]
+      .filter(connection => policy.isAliasAllowed(connection.alias))
+      .sort(sortByLastUsed)
+      .map(connection => connection.alias);
+  } catch {
+    // A broken store must not keep the server from starting; the tools report it.
+  }
+  return aliases.length > 0 && aliases.length <= MAX_INSTRUCTION_ALIASES
+    ? `${purpose} Aliases when this session started: ${aliases.join(', ')}. Use them directly with run_command, run_on_many, and the file tools; list_connections has host details and later changes.`
+    : `${purpose} Call list_connections for the aliases, then run_command or run_on_many.`;
+};
 
 /** List/resource shape: identity plus only the fields an agent acts on. */
 const serializeConnectionSummary = (connection: Connection): Record<string, unknown> => ({
@@ -1277,8 +1299,8 @@ export const createMcpServer = async (options: McpServerOptions = {}): Promise<M
     },
     {
       instructions: [
-        'SSH connection manager: call list_connections, then run_command or run_on_many.',
-        'Read the sshya://guide resource before the first command for output caps, pooling, truncation advice, and error handling.',
+        aliasInstruction(policy),
+        'Failures carry errorKind and a hint; sshya://guide has the details on output caps, pooling, and errors.',
         policy.inlineSummary(),
         ...(policy.readOnly ? [READ_ONLY_NOTE] : []),
         ...(policy.lockStore && !policy.readOnly
