@@ -6,6 +6,9 @@ tool calls. This directory is research only: it does not change product code.
 The narrative report with numbers and recommendations is
 [`REPORT.md`](./REPORT.md).
 
+[`agents/`](./agents/README.md) is a separate benchmark with real LLM agents and real
+sshd servers (Docker): plain ssh vs the sshya CLI and MCP.
+
 ## Run
 
 ```bash

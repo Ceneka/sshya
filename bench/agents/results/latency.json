@@ -1,0 +1,39 @@
+{
+  "n": 8,
+  "unit": "ms, median",
+  "rows": [
+    {
+      "rtt": 0,
+      "ssh": 288,
+      "ssh + ControlMaster": 8,
+      "sshya run (first)": 623,
+      "sshya run (pooled)": 103,
+      "5 hosts: ssh loop": 2076,
+      "5 hosts: sshya loop (pooled)": 1121,
+      "MCP run_command (pooled)": 18,
+      "5 hosts: MCP run_on_many (pooled)": 91
+    },
+    {
+      "rtt": 40,
+      "ssh": 782,
+      "ssh + ControlMaster": 97,
+      "sshya run (first)": 1034,
+      "sshya run (pooled)": 230,
+      "5 hosts: ssh loop": 4438,
+      "5 hosts: sshya loop (pooled)": 1939,
+      "MCP run_command (pooled)": 174,
+      "5 hosts: MCP run_on_many (pooled)": 166
+    },
+    {
+      "rtt": 150,
+      "ssh": 2275,
+      "ssh + ControlMaster": 324,
+      "sshya run (first)": 2305,
+      "sshya run (pooled)": 524,
+      "5 hosts: ssh loop": 11617,
+      "5 hosts: sshya loop (pooled)": 2658,
+      "MCP run_command (pooled)": 347,
+      "5 hosts: MCP run_on_many (pooled)": 366
+    }
+  ]
+}
