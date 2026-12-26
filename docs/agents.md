@@ -162,7 +162,7 @@ sshya run web --timeout 30 --max-output 256k --json -- 'du -sh /var/*'
 # Pass a local secret without putting its value in argv or the transcript
 sshya run web --json --secret-file TOKEN=/path/to/token -- 'curl -H "Authorization: Bearer $TOKEN" https://api'
 
-# First contact with an unknown host key: retry with TOFU
+# First contact, after verifying the host: accept its key once
 sshya run web --accept-new-host-key --json -- hostname
 
 # Reuse is automatic; inspect or drop pooled masters
@@ -171,7 +171,7 @@ sshya pool close web
 
 # Self-diagnosis (optionally probes every alias in parallel)
 sshya doctor --json
-sshya doctor --probe --accept-new-host-key
+sshya doctor --probe
 
 # Connectivity check: exits 1 and reports stderr/hint when it fails
 sshya test web --json
@@ -184,7 +184,7 @@ cat connections.json | sshya import - --strategy overwrite --json
 
 - A `run` or `copy` timeout exits `124`; a failing remote command passes through its SSH exit code. `run --json` sets `"ok": false` and fills `errorKind`/`hint`; a timeout also sets `timedOut: true` and `remoteMayStillRun: true` when the command had started (a wait timeout at the warm gate reports `remoteMayStillRun: false` and that the command was not started). With `--json`, every failure of every command carries `errorKind` and `hint`.
 - `--no-reuse` forces a cold connection (useful to verify that a host really accepts new sessions, or after changing sshd configuration).
-- Host keys are checked by OpenSSH by default. MCP tools trust an unknown key once (TOFU) unless `acceptNewHostKey: false`; the CLI opts in with `--accept-new-host-key`, and `--strict-host-key` forces an already-known key.
+- Host keys are checked by OpenSSH by default. An unknown server is refused until someone verifies it; then opt in once with `--accept-new-host-key` (CLI) or `acceptNewHostKey: true` (MCP), and `--strict-host-key` forces an already-known key.
 - Set `SSHYA_DB=/path/to/sshm.json` to use an isolated store (useful for tests and per-agent workspaces). `SSHYA_JSON=1` forces JSON output.
 - Interactive prompts are still used when you omit flags in a terminal. With no TTY, a missing alias or field is an error rather than a hang.
 - Secrets are limited to 16 values of 64 KiB each (no NUL bytes); names match `^[A-Za-z_][A-Za-z0-9_]*$`, cannot start with `__sshya`, and cannot repeat. `--secret-env` errors if the local variable is unset; secret file errors name the path, never the content. Piped stdin (`< file`) is still forwarded after the secret header in `--json` and non-TTY stdout runs; `--no-stdin` drops it. `--tty` is rejected with `invalid_input` when secrets are present.

@@ -288,7 +288,7 @@ const runRemote = async (
     captureStdoutBytes: options.captureStdoutBytes,
     ...(options.spill === true ? { spill: true } : {}),
     reuse: true,
-    // MCP defaults to first-contact trust (TOFU) unless the operator set a stricter env policy.
+    // No per-call flag here: the operator's env policy or OpenSSH's own default applies.
     hostKeyChecking: resolveMcpHostKeyChecking(),
     stdin: options.stdin,
   });

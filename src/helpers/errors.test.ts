@@ -40,6 +40,8 @@ describe('classifySshError', () => {
     expect(result?.kind).toBe('host-key');
     expect(result?.retryable).toBe(true);
     expect(result?.hint).toContain('accept-new-host-key');
+    // Verification comes before the flag, so an agent does not retry blindly.
+    expect(result?.hint.indexOf('fingerprint')).toBeLessThan(result!.hint.indexOf('accept-new-host-key'));
   });
 
   test('classifies authentication failures', () => {

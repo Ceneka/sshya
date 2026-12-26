@@ -1239,6 +1239,16 @@ describe('MCP SSH policy flags', () => {
     seed([{ alias: 'web' }]);
 
     try {
+      delete process.env.SSHYA_HOST_KEY_CHECKING;
+      await withServer({}, async (client) => {
+        // No policy anywhere: OpenSSH decides, first-contact trust is never implied.
+        await callJson(client, 'run_command', { alias: 'web', command: 'true', reuse: false });
+        await callJson(client, 'read_remote_file', { alias: 'web', path: 'app.conf' });
+      });
+      const defaults = fs.readFileSync(argvLog, 'utf8');
+      expect(defaults).toContain('BatchMode=yes');
+      expect(defaults).not.toContain('StrictHostKeyChecking');
+
       process.env.SSHYA_HOST_KEY_CHECKING = 'strict';
       await withServer({}, async (client) => {
         // Omitted flag must not override the operator's strict policy.

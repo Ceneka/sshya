@@ -166,7 +166,7 @@ sshya test web --json
 ```bash
 sshya doctor
 sshya doctor --json
-sshya doctor --probe --accept-new-host-key
+sshya doctor --probe
 ```
 
 `doctor` checks the local SSH setup (`ssh`/`scp` binaries), stored keys, ssh agent, connection store, and pool. With `--probe` it runs `true` on every stored connection in parallel to check reachability. Also available: `--timeout <seconds>` (probe timeout, default 5), `--accept-new-host-key`, and `--json` for a single diagnostic document. Every JSON error includes an `errorKind` and `hint`.

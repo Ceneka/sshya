@@ -1026,6 +1026,28 @@ suite('local sshd end to end (SSHYA_E2E=1)', () => {
       }
     }, 60_000);
 
+    test('refuses an unknown host key until the caller opts in once', async () => {
+      const fresh = createIsolation(root, 'mcp-hostkey', sshd, { preloadHostKey: false });
+      extraIsolations.push({ variant: CLI_VARIANTS[1]!, isolation: fresh });
+      seedMcp(fresh);
+      const session = await openMcp(fresh, []);
+      try {
+        const run = (extra: Record<string, unknown> = {}) =>
+          callToolJson<RunPayload>(session.client, 'run_command', { alias: 'alpha', command: 'true', ...extra });
+
+        const refused = await run();
+        expect(refused.data.errorKind).toBe('host-key');
+        expect(refused.data.hint).toContain('acceptNewHostKey: true');
+        expect(fs.readFileSync(fresh.knownHosts, 'utf8')).toBe('');
+
+        expect((await run({ acceptNewHostKey: true })).data.ok).toBe(true);
+        expect(fs.statSync(fresh.knownHosts).size).toBeGreaterThan(0);
+        expect((await run({ reuse: false })).data.ok).toBe(true);
+      } finally {
+        await session.close();
+      }
+    }, 60_000);
+
     test('writes text, base64, appended, mode-controlled, and nested files', async () => {
       const session = await openMcp(mcpIsolation, []);
       try {

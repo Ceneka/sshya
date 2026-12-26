@@ -60,17 +60,18 @@ export interface SshArgsOptions extends SshOptionArgsOptions {
 
 /**
  * MCP host-key policy. An explicit caller flag wins; otherwise the operator's
- * `SSHYA_HOST_KEY_CHECKING` applies, and the MCP default is first-contact trust.
+ * `SSHYA_HOST_KEY_CHECKING` applies, and without it OpenSSH decides, exactly like
+ * the CLI: under BatchMode an unknown host key is refused, never trusted silently.
  * `false` must force `strict` even when the environment asks for `accept-new`.
  */
-export const resolveMcpHostKeyChecking = (acceptNewHostKey?: boolean): HostKeyChecking => {
+export const resolveMcpHostKeyChecking = (acceptNewHostKey?: boolean): HostKeyChecking | undefined => {
   if (acceptNewHostKey === true) {
     return 'accept-new';
   }
   if (acceptNewHostKey === false) {
     return 'strict';
   }
-  return envHostKeyChecking() ?? 'accept-new';
+  return envHostKeyChecking();
 };
 
 const envHostKeyChecking = (): HostKeyChecking | undefined => {
