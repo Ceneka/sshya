@@ -279,6 +279,28 @@ describe('MCP alias allowlist', () => {
     });
   });
 
+  test('names only allowed aliases in the instructions', async () => {
+    seed([{ alias: 'web' }, { alias: 'stg-web' }, { alias: 'stg-db' }]);
+    await withServer({ aliases: 'stg-*' }, async (client) => {
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toMatch(/Aliases when this session started: (stg-web, stg-db|stg-db, stg-web)\./);
+      expect(instructions).not.toContain('Read the sshya://guide resource before');
+    });
+  });
+
+  test('points to list_connections when there are no aliases, too many, or a broken store', async () => {
+    const expectListing = () => withServer({}, async (client) => {
+      expect(client.getInstructions()).toContain('Call list_connections for the aliases');
+      expect(client.getInstructions()).not.toContain('Aliases when this session started');
+    });
+    seed([]);
+    await expectListing();
+    seed(Array.from({ length: 41 }, (_, i) => ({ alias: `host-${i}` })));
+    await expectListing();
+    fs.writeFileSync(process.env.SSHYA_DB!, '{broken');
+    await expectListing();
+  });
+
   test('refuses every alias-targeting tool before touching the host', async () => {
     seed([{ alias: 'web' }, { alias: 'db' }]);
 
@@ -1217,6 +1239,16 @@ describe('MCP SSH policy flags', () => {
     seed([{ alias: 'web' }]);
 
     try {
+      delete process.env.SSHYA_HOST_KEY_CHECKING;
+      await withServer({}, async (client) => {
+        // No policy anywhere: OpenSSH decides, first-contact trust is never implied.
+        await callJson(client, 'run_command', { alias: 'web', command: 'true', reuse: false });
+        await callJson(client, 'read_remote_file', { alias: 'web', path: 'app.conf' });
+      });
+      const defaults = fs.readFileSync(argvLog, 'utf8');
+      expect(defaults).toContain('BatchMode=yes');
+      expect(defaults).not.toContain('StrictHostKeyChecking');
+
       process.env.SSHYA_HOST_KEY_CHECKING = 'strict';
       await withServer({}, async (client) => {
         // Omitted flag must not override the operator's strict policy.

@@ -16,7 +16,7 @@ This reference lists every environment variable, where sshya stores its files, a
 | `SSHYA_SPILL_DIR` | `$XDG_RUNTIME_DIR/sshya-<uid>/out` | Directory for saved truncated outputs (0600 in 0700) |
 | `SSHYA_SPILL_MAX` | `64m` | Per-stream cap on the saved spill copy (then `spillTruncated: true`) |
 | `SSHYA_SPILL_TTL` | `86400` | Seconds before saved outputs are cleaned up (`0` disables age cleanup) |
-| `SSHYA_HOST_KEY_CHECKING` | ssh default | `strict`, `accept-new`, or `ask` |
+| `SSHYA_HOST_KEY_CHECKING` | ssh default | `strict`, `accept-new`, or `ask`; applies to the CLI and MCP |
 | `SSHYA_SSH_BIN` / `SSHYA_SCP_BIN` | `ssh` / `scp` | Alternate binaries |
 | `SSHYA_MCP_ALLOW` | unset | Alias allowlist for `sshya mcp` (comma-separated, supports `*`/`?` globs; an empty value denies every alias) |
 | `SSHYA_MCP_READ_ONLY` | unset | `1` removes MCP tools that mutate the store or write files |

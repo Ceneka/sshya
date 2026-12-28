@@ -58,7 +58,7 @@
         },
         {
           "name": "SSHYA_HOST_KEY_CHECKING",
-          "description": "Host key policy: strict, accept-new, or ask (MCP defaults to accept-new).",
+          "description": "Host key policy: strict, accept-new, or ask (default: OpenSSH's own, which refuses unknown hosts in non-interactive use).",
           "format": "string",
           "isRequired": false
         }

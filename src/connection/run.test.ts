@@ -565,6 +565,101 @@ describe('executeSshCommand secrets', () => {
   });
 });
 
+describe('background jobs', () => {
+  /** Like real ssh: returns only once every holder of the remote stdout/stderr is gone. */
+  const writeWaitingSsh = (): string =>
+    writeScript('waiting-ssh', 'for last; do :; done\n( sh -c "$last" 2>&1 1>&4 | cat >&2 ) 4>&1 | cat');
+  const LEFTOVER = 'cd / && sleep 20 >/dev/null 2>&1 </dev/null &';
+
+  const withSsh = async <T>(run: () => Promise<T>): Promise<T> => {
+    const previous = process.env.SSHYA_SSH_BIN;
+    process.env.SSHYA_SSH_BIN = writeWaitingSsh();
+    try {
+      return await run();
+    } finally {
+      if (previous === undefined) delete process.env.SSHYA_SSH_BIN;
+      else process.env.SSHYA_SSH_BIN = previous;
+    }
+  };
+
+  test('returns with the real exit code instead of waiting for the job', async () => {
+    const result = await withSsh(() => executeSshCommand(connection, `${LEFTOVER} echo out; echo err >&2; exit 3`, { reuse: false, timeoutMs: 15_000 }));
+    expect(result).toMatchObject({ ok: false, exitCode: 3, stdout: 'out\n', stderr: 'err\n', timedOut: false, backgroundJob: true });
+    expect(result.hint).toContain('background job');
+    expect(result.remoteCommand).not.toContain('__sshya_exit');
+    expect(result.durationMs).toBeLessThan(8_000);
+  }, 20_000);
+
+  test('keeps output from jobs that are still writing', async () => {
+    const result = await withSsh(() => executeSshCommand(
+      connection, '(for i in 1 2 3; do sleep 1; echo "tick $i"; done) & echo started', { reuse: false, timeoutMs: 15_000 }));
+    expect(result).toMatchObject({ ok: true, exitCode: 0, stdout: 'started\ntick 1\ntick 2\ntick 3\n' });
+    expect(result.backgroundJob).toBeUndefined();
+  }, 20_000);
+
+  test('covers scripts sent over inline stdin', async () => {
+    const result = await withSsh(() => executeSshCommand(connection, 'sh -s', { stdin: `${LEFTOVER}\necho sent\n`, reuse: false, timeoutMs: 15_000 }));
+    expect(result).toMatchObject({ ok: true, stdout: 'sent\n', backgroundJob: true });
+  }, 20_000);
+
+  test('an ampersand in an argument changes nothing', async () => {
+    const result = await withSsh(() => executeSshCommand(connection, "echo 'a=1&b=2'", { reuse: false }));
+    expect(result).toMatchObject({ ok: true, stdout: 'a=1&b=2\n', stderr: '' });
+    expect(result.backgroundJob).toBeUndefined();
+  });
+
+  test('streamed CLI output passes through without the mark, however large', () => {
+    const env = { SSHYA_DB: writeCliDb(), SSHYA_SSH_BIN: writeWaitingSsh() };
+    const big = runCli(['run', 'prod-api', 'seq 1 60000 & wait; echo done'], undefined, env);
+    expect(big.status).toBe(0);
+    expect(big.stdout).toBe(`${Array.from({ length: 60_000 }, (_, i) => i + 1).join('\n')}\ndone\n`);
+    expect(big.stderr).toBe('');
+
+    const left = runCli(['run', 'prod-api', `${LEFTOVER} echo started`], undefined, env);
+    expect(left).toMatchObject({ status: 0, stdout: 'started\n' });
+    expect(left.stderr).toContain('background job');
+  }, 20_000);
+});
+
+describe('run-many CLI', () => {
+  const fleet = () => {
+    const dbPath = writeCliDb();
+    fs.writeFileSync(dbPath, JSON.stringify(['web', 'db', 'cache'].map((alias, i) => ({ id: i + 1, alias, user: 'tester', host: `${alias}.test` }))));
+    // Runs the command locally with $H set to the target host; cache.test refuses.
+    const ssh = writeScript('fleet-ssh', 'for last; do t=$prev; prev=$last; done\nexport H=${t#*@}\n[ "$H" = cache.test ] && { echo "ssh: connect to host cache.test port 22: Connection refused" >&2; exit 255; }\nexec sh -c "$last"');
+    return { SSHYA_DB: dbPath, SSHYA_SSH_BIN: ssh };
+  };
+
+  test('prints one block per host in the given order and fails if any host failed', () => {
+    const result = runCli(['run-many', 'db,cache,web,db,wbe', 'echo', '--', '$H'], undefined, fleet());
+    expect(result.status).toBe(1);
+    const blocks = result.stdout.split(/^== /m).slice(1);
+    expect(blocks.map(block => block.split(' ')[0])).toEqual(['db', 'cache', 'web', 'wbe']);
+    expect(blocks[0]).toContain('(ok)\n');
+    expect(blocks[0]).toContain('db.test');
+    expect(blocks[1]).toContain('failed: refused, exit 255');
+    expect(blocks[1]).toContain('Hint:');
+    expect(blocks[3]).toContain('alias_not_found');
+  });
+
+  test('leaves command flags to the remote command and reports JSON', () => {
+    const env = fleet();
+    const result = runCli(['run-many', '--json', 'web,db', 'printf', '%s', '--json'], undefined, env);
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout);
+    expect(payload).toMatchObject({ ok: true, summary: { total: 2, succeeded: 2, failed: 0 } });
+    expect(payload.results.map((host: { alias: string; stdout: string }) => [host.alias, host.stdout])).toEqual([['web', '--json'], ['db', '--json']]);
+    const stored = JSON.parse(fs.readFileSync(env.SSHYA_DB, 'utf8')) as Array<{ alias: string; lastUsed?: number }>;
+    expect(stored.filter(entry => entry.lastUsed).map(entry => entry.alias)).toEqual(['web', 'db']);
+  });
+
+  test('rejects a missing command', () => {
+    const result = runCli(['run-many', '--json', 'web'], undefined, fleet());
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, errorKind: 'invalid_input' });
+  });
+});
+
 describe('resolveRunTimeoutMs', () => {
   test('defaults to 120s for JSON or non-TTY output', () => {
     expect(resolveRunTimeoutMs(undefined, { json: true, stdoutIsTTY: true })).toBe(DEFAULT_RUN_TIMEOUT_MS);

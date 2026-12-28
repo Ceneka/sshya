@@ -60,7 +60,7 @@ const clientRules: Rule[] = [
   {
     kind: 'host-key',
     pattern: /Host key verification failed|No .+ host key is known|not a valid known_hosts/i,
-    hint: 'First contact with this host. Retry with `--accept-new-host-key` on the CLI or `acceptNewHostKey: true` in MCP to trust the key once (TOFU), or preload it with `ssh-keyscan -p <port> <host> >> ~/.ssh/known_hosts`.',
+    hint: 'This host is not in known_hosts yet. Do not trust it blindly: have the user or a trusted record confirm its key fingerprint first. Then retry with `--accept-new-host-key` on the CLI or `acceptNewHostKey: true` in MCP to save the key; later calls need no flag. If nobody can confirm it, report the host as unverified.',
     retryable: true,
   },
   {

@@ -96,12 +96,28 @@ $ sshya run web --json -- 'df -h / | tail -1'
 
 $ sshya run db --json -- uptime
 {"ok":false,"alias":"db","exitCode":255,"errorKind":"host-key",
- "hint":"First contact with this host. Retry with `--accept-new-host-key` on the CLI or `acceptNewHostKey: true` in MCP to trust the key once (TOFU), ...", ...}
+ "hint":"This host is not in known_hosts yet. Do not trust it blindly: have the user or a trusted record confirm its key fingerprint first. ...", ...}
 ```
 
 MCP replies are even more compact: echoed input, empty streams, and zero
 counters are dropped, so a successful `run_command` usually costs a few dozen
 tokens. Details in [docs/agents.md](docs/agents.md).
+
+### Measured with real agents
+
+DeepSeek V4.1 Flash and Claude Sonnet 5.6 solved 10 server tasks over a 40 ms
+link, 480 runs in total. Change with the sshya CLI and its skill:
+
+| Compared with | Time | Tool calls | Context tokens |
+| --- | ---: | ---: | ---: |
+| `ssh`, when the agent has to find out how to connect | **-33% to -49%** | -40% to -58% | -45% to -56% |
+| `ssh` with a complete `~/.ssh/config` the agent knows about | -12% | -7% to -13% | -2% to +13% |
+
+- **Background jobs:** starting a service with `nohup … &` hung 16 of 32 runs with `ssh` or sshya 0.11.1, and 0 of 16 with this version.
+- **Safety:** DeepSeek switched off host key checking in 7 of 80 `ssh` runs and never with sshya; it printed the API token in 13 of 80, against 1 of 160 with sshya.
+- **Where it doesn't help:** against a well-kept `~/.ssh/config`, most of the time saved comes from the background-job task. The MCP server is about as fast as the CLI, but its tool schemas make it use more context than `ssh`.
+
+Method, every number and the caveats: [bench/agents](https://github.com/Ceneka/sshya/tree/main/bench/agents).
 
 ## Quick start
 
@@ -113,6 +129,7 @@ npm install -g sshya                     # installs `sshya` and `s`
 sshya add web root@203.0.113.10 --port 2222 --key ~/.ssh/id_ed25519
 s                                        # pick a server and connect
 sshya run web -- uptime                  # one-off command
+sshya run-many web,db,cache uptime       # the same on several hosts in parallel
 sshya copy --download web /var/log/app.log ./
 sshya doctor --probe                     # check ssh, keys, agent, and every host
 ```
@@ -155,7 +172,7 @@ Then just ask:
 > *"Tail the nginx error log on web and explain the 502s."*
 
 No MCP? Agents that drive a shell can use the CLI directly:
-`sshya run web --json -- <command>`, `sshya list --json`, `sshya test web --json`.
+`sshya list`, `sshya run web '<command>'`, `sshya run-many web,db '<command>'`. Add `--json` when a script parses the result.
 The [sshya Agent Skill](skills/sshya/SKILL.md) packages those rules and recipes
 for shell-capable agents. Install it with the CLI, so it always matches your version:
 

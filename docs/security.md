@@ -69,11 +69,11 @@ A connection can be marked `readonly: true` to refuse `replace_in_remote_file`, 
 
 ## Host key policy
 
-- Host keys are checked by OpenSSH by default on the CLI. The CLI opts in to first-contact trust with `--accept-new-host-key`, and `--strict-host-key` forces an already-known key (`StrictHostKeyChecking=yes`).
+- Host keys are checked by OpenSSH by default, on the CLI and in MCP: non-interactive calls refuse a server that is not in `known_hosts` (`errorKind: "host-key"`). Verify the server first, then accept its key once. The CLI opts in to first-contact trust with `--accept-new-host-key`, and `--strict-host-key` forces an already-known key (`StrictHostKeyChecking=yes`).
 - MCP tools use a tri-state `acceptNewHostKey`:
   - `true` — accepts new host keys on first contact (TOFU).
   - `false` — forces `StrictHostKeyChecking=yes`.
-  - omitted — honors `SSHYA_HOST_KEY_CHECKING`, falling back to first-contact trust (`accept-new`).
+  - omitted — honors `SSHYA_HOST_KEY_CHECKING`, falling back to the OpenSSH default. Up to 0.11.1 it fell back to `accept-new`; set `SSHYA_HOST_KEY_CHECKING=accept-new` in the MCP server's environment to keep that.
 - `SSHYA_HOST_KEY_CHECKING` accepts `strict`, `accept-new`, or `ask` (otherwise the OpenSSH default applies).
 - A changed host key is reported as `host-key-changed`; verify out of band and, if legitimate, remove the old entry with `ssh-keygen -R <host>` (or `ssh-keygen -R [host]:port`). Do not disable host key checking blindly.
 

@@ -185,6 +185,7 @@ type RunLike = {
   stderrTruncated?: boolean;
   timedOut?: boolean;
   remoteMayStillRun?: boolean;
+  backgroundJob?: boolean;
   durationMs?: number;
   timeoutMs?: number | null;
   signal?: NodeJS.Signals | null;
@@ -231,6 +232,7 @@ export const compactRunResult = (result: RunLike): Record<string, unknown> => {
     if (result.remoteMayStillRun !== false) out.remoteMayStillRun = true;
     if (result.timeoutMs !== undefined && result.timeoutMs !== null) out.timeoutMs = result.timeoutMs;
   }
+  if (result.backgroundJob === true) out.backgroundJob = true;
   if (result.signal !== undefined && result.signal !== null) out.signal = result.signal;
   if (typeof result.durationMs === 'number' && (result.durationMs > 5000 || result.timedOut === true)) {
     out.durationMs = result.durationMs;
@@ -273,6 +275,26 @@ const compactRun = (result: RunResult, verbose: boolean): Record<string, unknown
 
 const sortByLastUsed = (a: Connection, b: Connection): number =>
   (b.lastUsed ?? 0) - (a.lastUsed ?? 0);
+
+/** Above this, names in the instructions would cost more than one list_connections call. */
+const MAX_INSTRUCTION_ALIASES = 40;
+
+/** Naming the aliases up front saves the list_connections call most sessions start with. */
+const aliasInstruction = (policy: McpPolicy): string => {
+  const purpose = "Runs commands and edits files on the user's servers over SSH.";
+  let aliases: string[] = [];
+  try {
+    aliases = [...getConnections()]
+      .filter(connection => policy.isAliasAllowed(connection.alias))
+      .sort(sortByLastUsed)
+      .map(connection => connection.alias);
+  } catch {
+    // A broken store must not keep the server from starting; the tools report it.
+  }
+  return aliases.length > 0 && aliases.length <= MAX_INSTRUCTION_ALIASES
+    ? `${purpose} Aliases when this session started: ${aliases.join(', ')}. Use them directly with run_command, run_on_many, and the file tools; list_connections has host details and later changes.`
+    : `${purpose} Call list_connections for the aliases, then run_command or run_on_many.`;
+};
 
 /** List/resource shape: identity plus only the fields an agent acts on. */
 const serializeConnectionSummary = (connection: Connection): Record<string, unknown> => ({
@@ -1223,7 +1245,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '## Failure handling',
           '- `errorKind` is stable: `host-key`, `host-key-changed`, `dns`, `refused`, `timeout`, `auth`, `key`, `algorithm`, `network`, `remote-permission`, `remote-command`, `remote`, `shell`, `tty`, `sudo_password`, `invalid-path`, `unknown`, `ssh-missing`, `not_found`, `is_a_directory`, `not_a_directory`, `not_a_regular_file`, `is_symlink`, `not_utf8`, `missing_tool`, `permission_denied`, `binary_file`, `file_too_large`, `match_count`, `conflict`, `grep_failed`, `invalid_pattern`, `invalid_input`, `write_failed`, `output_not_found`, `cancelled`, plus `alias_not_found`, `invalid_arguments`, `already_exists`, `skipped`, `store_error`, `alias_not_allowed`, `read_only`, `connection_readonly`, and `linked_connection`.',
           '- An unknown alias returns `errorKind: "alias_not_found"` with up to three `suggestions`; fix the alias and retry, never execute against a suggestion automatically.',
-          '- Read `hint` before retrying. Common fixes: `acceptNewHostKey: true` for first contact, a corrected `keyPath`, a different port, or `tty: true` when sudo needs a terminal. Prefer passwordless `sudo -n` for agents.',
+          '- Read `hint` before retrying. Common fixes: a corrected `keyPath`, a different port, or `tty: true` when sudo needs a terminal. Prefer passwordless `sudo -n` for agents.',
           '- A timeout stops waiting locally only: the reply carries `timedOut: true`, `remoteMayStillRun: true`, and a hint saying the remote command may still finish and mutate the host. If the call times out while waiting for another call\'s pooled SSH login before spawning ssh, the command was not started: `timedOut: true` is returned without `remoteMayStillRun` and the hint says so.',
           '- `test_connection` is a cheap `true` probe. `run_on_many` checks a fleet in one call.',
           '',
@@ -1237,7 +1259,7 @@ const registerTools = async (server: McpServer, policy: McpPolicy): Promise<void
           '- A connection with `readonly: true` refuses replace_in_remote_file, write_remote_file, and copy_file uploads. MCP cannot clear `readonly` or remove the connection; use the sshya CLI. The flag does not restrict run_command.',
           '',
           '## Safety',
-          '- Host keys: omitted `acceptNewHostKey` honors `SSHYA_HOST_KEY_CHECKING`, else TOFU (`accept-new`); `true` forces `accept-new`; `false` forces `strict`. File tools follow the same env policy.',
+          '- Host keys: an unknown host fails with `errorKind: "host-key"`. Only after the user or a trusted record has verified the host, call `test_connection` or `run_command` once with `acceptNewHostKey: true`; the key is saved, so file tools work afterwards. Otherwise report the host as unverified. Never bypass `host-key-changed`: stop and tell the user. `acceptNewHostKey: false` forces `strict`; omitted honors `SSHYA_HOST_KEY_CHECKING`, else OpenSSH\'s default.',
           '- Read-only mode guards the sshya store against MCP mutations and the remote host against uploads (and refuses run_command/run_on_many secretFiles). It does not sandbox anything: run_command and run_on_many can still change anything the SSH user can, and copy_file downloads still write local files at the chosen path.',
           '- `--lock-store`/`SSHYA_MCP_LOCK_STORE=1` removes add/update/remove/import but keeps remote execution and file writes. Use it when the store must stay fixed while agents still deploy.',
           '- Note that `--aliases` filters aliases, not hosts: without `--lock-store`, an agent can repoint an allowed alias to another host.',
@@ -1277,8 +1299,8 @@ export const createMcpServer = async (options: McpServerOptions = {}): Promise<M
     },
     {
       instructions: [
-        'SSH connection manager: call list_connections, then run_command or run_on_many.',
-        'Read the sshya://guide resource before the first command for output caps, pooling, truncation advice, and error handling.',
+        aliasInstruction(policy),
+        'Failures carry errorKind and a hint; sshya://guide has the details on output caps, pooling, and errors.',
         policy.inlineSummary(),
         ...(policy.readOnly ? [READ_ONLY_NOTE] : []),
         ...(policy.lockStore && !policy.readOnly
